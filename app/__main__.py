@@ -67,6 +67,37 @@ def hold_instance_lock(path=None):
     return f
 
 
+class _Stamped:
+    """stdout wrapper that prefixes every line with the wall-clock time.
+
+    The log had no times at all, so "sometimes it's slow" could not be told
+    apart from "it hung for 30 s" after the fact."""
+
+    def __init__(self, stream):
+        import threading
+
+        self._stream = stream
+        self._bol = True
+        self._lock = threading.Lock()
+
+    def write(self, text):
+        import time
+
+        with self._lock:
+            out = []
+            for piece in text.splitlines(True):
+                if self._bol:
+                    now = time.time()
+                    out.append(time.strftime("%H:%M:%S", time.localtime(now))
+                               + f".{int(now * 1000) % 1000:03d} ")
+                out.append(piece)
+                self._bol = piece.endswith("\n")
+            return self._stream.write("".join(out))
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 def required_hf_repos(config):
     """The HuggingFace repos this config's engines will load."""
     from .stt import _MLX_REPOS
@@ -122,6 +153,11 @@ def main(argv=None):
               flush=True)
         return 0
     main._lock = lock  # keep the fd alive for the process lifetime
+
+    import time
+
+    sys.stdout = _Stamped(sys.stdout)
+    print(f"[app] started {time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
 
     # Which code is this, actually? The source repo and the runtime copy
     # (~/Library/WhisperFlow) have drifted apart before and cost whole days;

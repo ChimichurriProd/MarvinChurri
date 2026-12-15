@@ -49,6 +49,15 @@ _TURN_SPEED = 4.0      # spin frames advanced per 20 Hz tick (~0.75 s per turn)
 _BACK_EYES = ((0.360, 0.525), (0.638, 0.525))
 _BACK_EYE_RGB = (0.37, 0.88, 1.0)   # cyan bloom for the oracle's voice glow
 
+# Reactive skins (meta.json "reactive": true) sit IN the desktop: a soft
+# shadow under the head, a tint toward whatever colour is behind him, and a
+# glance toward the mouse pointer when it moves (scrubbing the "gaze" clip).
+_AMBIENT_EVERY = 30      # ticks between background samples (1.5 s)
+_AMBIENT_TINT = 0.34     # strength of the surround tint at the head's rim
+_GAZE_REACH = 520.0      # px of pointer distance for a full head turn
+_GAZE_HOLD = 50          # ticks he keeps looking after the pointer stops
+_GAZE_NEAR = 70.0        # pointer this close = on top of him: look straight
+
 # "Show Marvin" attention bounce: how many 20 Hz ticks the whole window hops
 # for after reveal() — long enough that the eye finds him wherever he is.
 _ATTN_TICKS = 44
@@ -110,7 +119,7 @@ _IDLE_GESTURE_CLIPS = ("skeptic", "curious", "glance", "blink", "yawn", "emote",
 # Per-clip one-shot playback speed (frames advanced per 20 Hz tick; default 1.0).
 # The 120-frame out-and-back gestures play at 1.6 (~3.75 s); spin stays a
 # quick flourish.
-_ONESHOT_SPEED = {"spin": 2.4, "angry": 1.6, "droop": 1.6, "drift": 1.6,
+_ONESHOT_SPEED = {"spin": 2.4, "confirm": 1.4, "refuse": 1.3, "angry": 1.6, "droop": 1.6, "drift": 1.6,
                   "eyeroll": 1.6, "focus": 1.6, "gleam": 1.6,
                   "doubletake": 1.6, "stretch": 1.6, "nuzzle": 1.6,
                   "hearteyes": 1.6, "super_saiyan": 1.6, "dizzy": 1.6,
@@ -123,6 +132,7 @@ try:
         NSBackingStoreBuffered,
         NSBezierPath,
         NSColor,
+        NSColorSpace,
         NSGraphicsContext,
         NSEvent,
         NSFont,
@@ -256,6 +266,26 @@ try:
                         except Exception:
                             pass
         return clips, eyes
+
+    def _load_marvin_gaze(base):
+        """Per-frame head yaw of the "gaze" clip (-1 = looking screen-left ..
+        +1 = right), turned into a lookup: 41 yaw steps -> frame index."""
+        import json
+
+        p = base / "gaze" / "gaze.json"
+        try:
+            yaw = json.loads(p.read_text())
+        except Exception:
+            return None
+        if not yaw or max(yaw) - min(yaw) < 0.2:
+            return None
+        lo, hi = min(yaw), max(yaw)
+        table = []
+        for k in range(41):
+            g = (k - 20) / 20.0                    # -1 .. +1
+            want = g * (hi if g > 0 else -lo)
+            table.append(min(range(len(yaw)), key=lambda i: abs(yaw[i] - want)))
+        return table
 
     def _screen_with_mouse():
         p = NSEvent.mouseLocation()
@@ -421,10 +451,16 @@ try:
                 # first (so the opaque head occludes it), the head next, then
                 # the in-front pass on top.
                 if c.clips or c.center is not None:
+                    if c.reactive:
+                        self._draw_ground_shadow(c, w, h)
                     self._draw_orb_layer(c, w, h, behind=True)
-                    self._draw_marvin_image(c, w, h)  # video flipbook / still
+                    if c.reactive and c.ambient is not None:
+                        self._draw_marvin_tinted(c, w, h)
+                    else:
+                        self._draw_marvin_image(c, w, h)  # flipbook / still
                     self._draw_orb_layer(c, w, h, behind=False)
                     self._draw_progress_ring(c, w, h)
+                    self._draw_status(c, w, h)
                     return
                 # fallback (no assets): 2D fake tilt/nod on the vector face
                 self._draw_orb_layer(c, w, h, behind=True)
@@ -439,6 +475,7 @@ try:
                 NSGraphicsContext.restoreGraphicsState()
                 self._draw_orb_layer(c, w, h, behind=False)
                 self._draw_progress_ring(c, w, h)
+                self._draw_status(c, w, h)
                 return
 
             # subtle dark tint over the frosted glass for contrast + a hairline
@@ -507,6 +544,13 @@ try:
             name = c._active_clip_name(c.mode)
             clip = c.clips.get(name) if name else None
             fi = 0
+            if (c.mode == "idle" and c.gaze_table and abs(c._gaze) > 0.1
+                    and "gaze" in c.clips):
+                # Glancing at the pointer: scrub the head-turn clip.
+                k = int(round(max(-1.0, min(1.0, c._gaze)) * 20)) + 20
+                gz = c.clips["gaze"]
+                gz[min(len(gz) - 1, c.gaze_table[k])].drawInRect_(rect)
+                return
             if clip:
                 fi = max(0, min(len(clip) - 1, int(c._clip_f)))
                 img = clip[fi]
@@ -526,6 +570,54 @@ try:
                     ).addClip()
                     self._eye_glow(rx, ry, rw, rh, eyes_seq[fi], level)
                     NSGraphicsContext.restoreGraphicsState()
+
+        @objc.python_method
+        def _draw_ground_shadow(self, c, w, h):
+            """A soft shadow hanging under the head, so he floats above the
+            desktop instead of being pasted on it. Invisible on dark
+            backgrounds, which is right: there is nothing to shadow."""
+            cx, cy = w / 2.0, h / 2.0
+            rw = w * (1.0 - 2.0 * _MARVIN_INSET)
+            NSGraphicsContext.saveGraphicsState()
+            t = NSAffineTransform.transform()
+            t.translateXBy_yBy_(cx, cy + rw * 0.42)   # view is flipped: +y is down
+            t.scaleXBy_yBy_(1.0, 0.30)
+            t.concat()
+            NSGradient.alloc().initWithStartingColor_endingColor_(
+                _rgb(0.0, 0.0, 0.0, 0.34), _rgb(0.0, 0.0, 0.0, 0.0)
+            ).drawFromCenter_radius_toCenter_radius_options_(
+                NSMakePoint(0, 0), 0.0, NSMakePoint(0, 0), rw * 0.36, 0)
+            NSGraphicsContext.restoreGraphicsState()
+
+        @objc.python_method
+        def _draw_marvin_tinted(self, c, w, h):
+            """Draw Marvin, then wash his rim with the colour behind him
+            (c.ambient), as if the desktop's light wrapped around the wool.
+            Done inside a transparency layer with source-atop so only his
+            own pixels take the colour, never the window around him."""
+            from Quartz import (CGContextBeginTransparencyLayer,
+                                CGContextEndTransparencyLayer,
+                                CGContextSetBlendMode, kCGBlendModeSourceAtop)
+
+            ctx = NSGraphicsContext.currentContext().CGContext()
+            CGContextBeginTransparencyLayer(ctx, None)
+            try:
+                self._draw_marvin_image(c, w, h)
+                r, g, b = c.ambient
+                rw = w * (1.0 - 2.0 * _MARVIN_INSET)
+                NSGraphicsContext.saveGraphicsState()
+                CGContextSetBlendMode(ctx, kCGBlendModeSourceAtop)
+                NSGradient.alloc().initWithColors_atLocations_colorSpace_(
+                    [_rgb(r, g, b, 0.05), _rgb(r, g, b, 0.10),
+                     _rgb(r, g, b, _AMBIENT_TINT)],
+                    (0.0, 0.55, 1.0), NSColorSpace.deviceRGBColorSpace()
+                ).drawFromCenter_radius_toCenter_radius_options_(
+                    NSMakePoint(w / 2.0, h / 2.0 + rw * 0.02), 0.0,
+                    NSMakePoint(w / 2.0, h / 2.0 + rw * 0.02), rw * 0.36,
+                    2)                      # keep the rim colour past the end
+                NSGraphicsContext.restoreGraphicsState()
+            finally:
+                CGContextEndTransparencyLayer(ctx)
 
         @objc.python_method
         def _draw_marvin_back(self, c, w, h):
@@ -636,6 +728,78 @@ try:
             self._orb_dot(cx + radius * math.cos(ang),
                           cy + radius * math.sin(ang),
                           r_tip, color, twinkle)
+
+        @objc.python_method
+        def _draw_status(self, c, w, h):
+            """Say in plain words what Marvin is doing, so nobody has to read
+            his body language: "Lyssnar…" while the key is held, a spinning
+            ring + "Tänker… 3 s" from release until the text lands, then a
+            short "Klar" — or "Hörde inget" when the take produced nothing
+            and has to be said again."""
+            cx, cy = w / 2.0, h / 2.0
+            radius = w * 0.17          # hugs the head, inside the orb's orbit
+            label_y = cy + radius + 22.0
+            flash = c._flash
+            if c.mode == "recording":
+                self._status_label("Lyssnar…", cx, label_y, (1.0, 0.42, 0.38))
+                return
+            if c.mode == "transcribing":
+                rgb = (1.0, 0.80, 0.30)
+                if c.progress is None:   # a file job owns the ring otherwise
+                    track = NSBezierPath.bezierPath()
+                    track.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise_(
+                        NSMakePoint(cx, cy), radius, 0.0, 360.0, False)
+                    _rgb(1, 1, 1, 0.10).setStroke()
+                    track.setLineWidth_(3.0)
+                    track.stroke()
+                    start = (c._anim * 320.0) % 360.0
+                    for width, alpha in ((9.0, 0.10), (4.6, 0.25), (2.4, 0.95)):
+                        arc = NSBezierPath.bezierPath()
+                        arc.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise_(
+                            NSMakePoint(cx, cy), radius, start, start + 100.0,
+                            False)
+                        _rgb(*rgb, alpha).setStroke()
+                        arc.setLineWidth_(width)
+                        arc.setLineCapStyle_(1)
+                        arc.stroke()
+                secs = c.busy_s or 0.0
+                text = "Tänker…" if secs < 2.0 else f"Tänker… {int(secs)} s"
+                self._status_label(text, cx, label_y, rgb)
+                return
+            if flash is not None:
+                kind, left, total = flash
+                fade = min(1.0, left / 8.0)   # last 0.4 s fades out
+                if kind == "missed":
+                    rgb, text = (1.0, 0.45, 0.35), "Hörde inget – säg igen"
+                elif kind == "clipboard":
+                    rgb, text = (1.0, 0.80, 0.30), "I urklipp – tryck Cmd+V"
+                else:
+                    rgb, text = (0.45, 0.95, 0.55), "Klar"
+                ring = NSBezierPath.bezierPath()
+                ring.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise_(
+                    NSMakePoint(cx, cy), radius, 0.0, 360.0, False)
+                _rgb(*rgb, 0.75 * fade).setStroke()
+                ring.setLineWidth_(3.0)
+                ring.stroke()
+                self._status_label(text, cx, label_y, rgb, fade)
+
+        @objc.python_method
+        def _status_label(self, text, cx, cy, rgb, alpha=1.0):
+            """Text on a dark capsule (readable over any desktop), centred."""
+            attrs = NSMutableDictionary.dictionary()
+            attrs[NSFontAttributeName] = NSFont.boldSystemFontOfSize_(12)
+            attrs[NSForegroundColorAttributeName] = _rgb(*rgb, alpha)
+            s = objc.lookUpClass("NSString").stringWithString_(text)
+            size = s.sizeWithAttributes_(attrs)
+            bw, bh = size.width + 20.0, size.height + 8.0
+            box = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                NSMakeRect(cx - bw / 2.0, cy - bh / 2.0, bw, bh),
+                bh / 2.0, bh / 2.0)
+            _rgb(0.05, 0.05, 0.08, 0.82 * alpha).setFill()
+            box.fill()
+            s.drawAtPoint_withAttributes_(
+                NSMakePoint(cx - size.width / 2.0, cy - size.height / 2.0),
+                attrs)
 
         def _draw_orb_layer(self, c, w, h, behind):
             """One depth layer of the model firefly (path: _orb_orbit, state:
@@ -958,12 +1122,22 @@ try:
             self.model = "small"
             self.warming = False  # STT models still loading (grey orb pulse)
             self.progress = None  # file-transcription fraction (ring), or None
+            self.busy_s = None    # seconds the pending take has been worked on
+            self._flash = None    # (kind, ticks left, total): "Klar"/"Hörde inget"
             self.hover = False
             self.skin = skin
             self.center = None
             self.back = None
             self.clips, self.clip_eyes = {}, {}
             self.back_eyes = _BACK_EYES
+            self.reactive = False   # skin opts in via meta.json
+            self.ambient = None     # smoothed (r, g, b) behind him
+            self._ambient_goal = None
+            self._ambient_t = 0
+            self.gaze_table = None
+            self._gaze = 0.0        # -1 (looking left) .. +1 (right)
+            self._gaze_hold = 0
+            self._mouse_prev = None
             if style == "marvin":
                 self._load_skin_assets(skin)
             self.levels = [0.0] * _BARS
@@ -1081,6 +1255,11 @@ try:
             meta = _load_marvin_meta(base)
             be = meta.get("back_eyes")
             self.back_eyes = (tuple(map(tuple, be)) if be else _BACK_EYES)
+            self.reactive = bool(meta.get("reactive"))
+            self.gaze_table = _load_marvin_gaze(base)
+            self.ambient = self._ambient_goal = None
+            self._ambient_t = 0
+            self._gaze = 0.0
 
         def set_skin(self, skin):
             """Swap to another Marvin skin in place (main thread only). Resets
@@ -1117,6 +1296,16 @@ try:
             if frac == self.progress:
                 return
             self.progress = frac
+            self._render()
+
+        def flash(self, kind):
+            """Show the outcome of a take for a moment: "done" (text landed)
+            or "missed" (nothing came of it — longer, it needs acting on)."""
+            ticks = {"missed": 50, "clipboard": 100}.get(kind, 24)
+            self._flash = (kind, ticks, ticks)
+            # Skins with reaction clips act it out too: a nod for "done", a
+            # head shake when nothing came of the take (no-op elsewhere).
+            self.play_oneshot("confirm" if kind == "done" else "refuse")
             self._render()
 
         def set_warming(self, on):
@@ -1215,10 +1404,18 @@ try:
                     dy = abs(math.sin(prog * math.pi * 4.0)) * 34.0 * k
                     dx = math.sin(prog * math.pi * 8.0) * 6.0 * k
                     self.window.setFrameOrigin_((bx + dx, by + dy))
+            if self.reactive:
+                self._tick_reactive(mode)
             # Decay the model-switch flare (~0.6 s). Runs before the oracle
             # early-return so a switch can't leave it stuck.
             if self._orb_pop > 0.0:
                 self._orb_pop = max(0.0, self._orb_pop - 0.08)
+            if self._flash is not None:
+                kind, left, total = self._flash
+                # A new take replaces the old verdict at once.
+                self._flash = ((kind, left - 1, total)
+                               if left > 1 and mode not in
+                               ("recording", "transcribing") else None)
             if mode == "recording":
                 self.levels = self.levels[1:] + [max(0.03, level)]
             elif mode == "transcribing":
@@ -1314,6 +1511,48 @@ try:
                 self._clip_dir = 1
             self._tick_orb(mode)
             self._render()
+
+        def _tick_reactive(self, mode):
+            """Surround colour (sampled now and then, eased every tick) and
+            the glance toward the mouse pointer."""
+            self._ambient_t -= 1
+            if self._ambient_t <= 0:
+                self._ambient_t = _AMBIENT_EVERY
+                try:
+                    from . import ambient
+
+                    self._ambient_goal = ambient.behind(self.window)
+                except Exception:
+                    self._ambient_goal = None
+            goal = self._ambient_goal
+            if goal is None:
+                self.ambient = None
+            elif self.ambient is None:
+                self.ambient = goal
+            else:
+                self.ambient = tuple(a + (g - a) * 0.12
+                                     for a, g in zip(self.ambient, goal))
+
+            target = 0.0
+            if (mode == "idle" and self.gaze_table and self._oneshot is None
+                    and self._turn_f < 0.5 and self._attn <= 0):
+                p = NSEvent.mouseLocation()
+                f = self.window.frame()
+                dx = p.x - (f.origin.x + f.size.width / 2.0)
+                dy = p.y - (f.origin.y + f.size.height / 2.0)
+                prev = self._mouse_prev
+                if prev is not None and (abs(p.x - prev[0]) + abs(p.y - prev[1])) > 3.0:
+                    self._gaze_hold = _GAZE_HOLD
+                self._mouse_prev = (p.x, p.y)
+                if self._gaze_hold > 0:
+                    self._gaze_hold -= 1
+                    if math.hypot(dx, dy) > _GAZE_NEAR:
+                        target = max(-1.0, min(1.0, dx / _GAZE_REACH))
+            else:
+                self._gaze_hold = 0
+            self._gaze += (target - self._gaze) * 0.22
+            if abs(self._gaze) < 0.01:
+                self._gaze = 0.0
 
         def _tick_orb(self, mode):
             """Advance the model firefly one 20 Hz tick: the organically

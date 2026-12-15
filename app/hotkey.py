@@ -11,6 +11,7 @@ A watchdog force-stops recording if the release event is missed (macOS can
 disable the event tap under load) or a recording runs past a hard cap.
 """
 
+import collections
 import queue
 import sys
 import threading
@@ -20,9 +21,10 @@ import numpy as np
 
 from .audio import BUILTIN, Recorder, is_builtin, lid_closed
 from .cleanup import clean_transcript, collapse_repeats
-from .injection import inject_text
+from . import focus
+from .injection import inject_text, set_clipboard
 from .permissions import is_trusted
-from .sound import play_done, play_start
+from .sound import play_done, play_miss, play_start
 from .stt import Transcriber, build_initial_prompt
 
 # What Marvin "says" when the ask pipeline can't produce an answer — in
@@ -39,6 +41,14 @@ _ASK_EMPTY = "I have nothing to say. For once, that's honest rather than rude."
 # ~0.05 from a MacBook's built-in mic in an ordinary room.
 SILENT_PEAK = 0.0003
 SILENT_MIN_SECONDS = 0.5
+# A take shorter than this is a brushed key, not speech: nothing can be said
+# in a quarter of a second, and Whisper invents a word for it anyway.
+MIN_TAKE_SECONDS = 0.3
+# Don't re-ping Ollama on every press; its keep_alive outlasts this easily.
+LLM_WARM_INTERVAL = 60.0
+CLIPBOARD_NOTICE = (
+    "Jag hittade inte tillbaka till textrutan, så texten ligger i urklipp. "
+    "Klicka där du vill ha den och tryck Cmd+V.")
 SILENT_NOTICE = (
     "Jag hör ingenting från {device}. Högerklicka på mig → Microphone och "
     "välj en annan, eller kolla System Settings → Privacy & Security → "
@@ -156,6 +166,13 @@ def resolve_trigger_vk(required):
 
 
 class PushToTalkApp:
+    # Take feedback for the UI (see __init__); class-level so a bare instance
+    # is still coherent.
+    busy_since = None
+    outcome = (0, None)
+    _take = None
+    history = collections.deque(maxlen=20)
+
     def __init__(self, config, on_status=None, on_answer=None, on_ask_start=None,
                  on_notice=None):
         self.config = config
@@ -191,6 +208,19 @@ class PushToTalkApp:
         # recording.)
         self._jobs = queue.Queue()
         self._pipeline_busy = False
+        # What the UI needs to answer "is he thinking, stuck, or done?":
+        # busy_since = when the oldest unfinished take was handed over (None
+        # when nothing is pending), outcome = (counter, "done" | "missed") of
+        # the last finished take. Plain attributes, read by the pill timer.
+        self.busy_since = None
+        self.outcome = (0, None)
+        self._llm_warmed = 0.0
+        # Where the user was typing when the current take began (see
+        # focus.py); travels with the take to the pipeline.
+        self._take = None
+        # The last dictations, newest last: a paste that went wrong must
+        # never mean the words are gone (menu: "Copy last dictation").
+        self.history = collections.deque(maxlen=20)
         # Serializes recorder.start()/stop() across the event-tap, listener,
         # watchdog and wake threads, so a lightning-fast tap can't interleave
         # them (a start() after its own stop() would capture forever).
@@ -629,6 +659,19 @@ class PushToTalkApp:
             # the user spends actually speaking — so answering feels instant
             # even on the first ask after Ollama has idled the model out.
             threading.Thread(target=self._warm_ask_model, daemon=True).start()
+        if kind != "ask":
+            # Note where the user is typing NOW, off the event-tap thread
+            # (a busy app can take a moment to answer).
+            take = self._take = {"target": None, "threads": []}
+            self._note_target_async(take, False)
+        if kind != "ask" and (
+                time.monotonic() - self._llm_warmed > LLM_WARM_INTERVAL):
+            # Same trick for dictation: if Ollama has unloaded the cleanup
+            # model, reload it WHILE the user talks instead of after (3.4 s
+            # cold vs 0.7 s warm, measured).
+            self._llm_warmed = time.monotonic()
+            threading.Thread(target=self._warm_cleanup_model,
+                             daemon=True).start()
         self.on_press()
 
     def _stop_recording(self, reason=""):
@@ -638,8 +681,9 @@ class PushToTalkApp:
             self._active = False
             self._hands_free = False
             kind = self._active_kind
-        if reason:
-            print(f"[rec] stop ({reason})", flush=True)
+            held = time.monotonic() - self._rec_start
+        print(f"[rec] stop after {held:.1f}s ({reason or 'key up'})",
+              flush=True)
         # Snapshot the audio NOW — recorder.stop() only flips a flag and
         # concatenates buffers, so the mic is immediately free for the next
         # press. The heavy stages run on the pipeline worker, FIFO behind
@@ -650,7 +694,14 @@ class PushToTalkApp:
             except Exception as exc:
                 print(f"[rec] recorder stop failed: {exc!r}", flush=True)
                 audio = None
-        self._jobs.put((kind, audio))
+        if self.busy_since is None:
+            self.busy_since = time.monotonic()
+        take = self._take if kind != "ask" else None
+        if take is not None:
+            # Still in a text field at release? Then that is the place (the
+            # user may have clicked into it after pressing the hotkey).
+            self._note_target_async(take, True)
+        self._jobs.put((kind, audio, held, take))
         # Thinking-face feedback the instant the key lifts (unless the user
         # already started the next take — then "recording" owns the display).
         if not self._active:
@@ -772,14 +823,17 @@ class PushToTalkApp:
     def _pipeline(self):
         """Worker draining finished recordings FIFO, one at a time."""
         while True:
-            kind, audio = self._jobs.get()
+            kind, audio, *rest = self._jobs.get()
             self._pipeline_busy = True
             try:
-                self._process(kind, audio)
+                self._process(kind, audio, *rest)
             except Exception as exc:
                 print(f"[rec] pipeline job failed: {exc!r}", flush=True)
+                self._missed()
             finally:
                 self._pipeline_busy = False
+                if self._jobs.empty():
+                    self.busy_since = None
                 if not self._active:
                     # Listen again — the processing time is the natural beat
                     # that keeps the tail of the user's own speech from being
@@ -789,17 +843,66 @@ class PushToTalkApp:
                     if self._jobs.empty():
                         self._status("idle")
 
-    def _process(self, kind, audio):
+    def _note_target_async(self, take, at_release):
+        t = threading.Thread(target=self._note_target,
+                             args=(take, at_release), daemon=True)
+        take.setdefault("threads", []).append(t)
+        t.start()
+
+    def _note_target(self, take, at_release):
+        """Record the typing place for *take*. At press: whatever has focus.
+        At release: only a real text field replaces it, so an accidental
+        click on a panel or the desktop mid-sentence changes nothing."""
+        target = focus.capture()
+        if target is None:
+            return
+        if getattr(target, "own", False):
+            # Marvin himself is in front (a click on him, his menu): nothing
+            # can be typed there. Go to the last text field the user was in.
+            if take.get("target") is None:
+                sticky = focus.last_place()
+                if sticky is not None:
+                    take["target"] = sticky
+                else:
+                    take["nowhere"] = True
+            return
+        focus._remember(target)
+        if not at_release or target.editable or take.get("target") is None:
+            take["target"] = target
+            take.pop("nowhere", None)
+
+    def _finished(self, result):
+        self.outcome = (self.outcome[0] + 1, result)
+
+    def _missed(self):
+        """The take produced nothing. Say so (own sound + Marvin's label), so
+        silence never has to be interpreted: no text is coming, dictate again."""
+        self._finished("missed")
+        play_miss(self.config)
+
+    def _process(self, kind, audio, held=None, take=None):
         # "transcribing" doubles as the busy/thinking indicator for both
         # pipelines (STT, and for ask, the LLM answer too) — but never
         # overwrite "recording" while a newer take is being spoken.
         if not self._active:
             self._status("transcribing")
+        t_start = time.monotonic()
         if audio is None or len(audio) == 0:
             print("[rec] no audio captured", flush=True)
+            self._missed()
             return
         seconds = len(audio) / self.config["audio"]["sample_rate"]
         peak = float(np.abs(audio).max())
+        if seconds < MIN_TAKE_SECONDS:
+            print(f"[rec] {seconds:.2f}s is a key tap, not a take — ignored",
+                  flush=True)
+            self._missed()
+            return
+        if held is not None and held - seconds > 1.0:
+            # The key was down much longer than the audio we got: the mic
+            # stream stalled (system overload), so words are missing.
+            print(f"[rec] WARNING: key held {held:.1f}s but only "
+                  f"{seconds:.1f}s of audio arrived", flush=True)
         if seconds >= SILENT_MIN_SECONDS and peak < SILENT_PEAK:
             # Digital silence: no real mic is that quiet, even in a still
             # room. It means an audio interface with nothing plugged in, or
@@ -808,6 +911,7 @@ class PushToTalkApp:
             name = self.recorder.device_name or "mikrofonen"
             print(f"[rec] captured {seconds:.1f}s of silence (peak {peak:.6f}) "
                   f"from {name!r} — skipped", flush=True)
+            self._missed()
             if (self.recorder.device == BUILTIN and is_builtin(name)
                     and lid_closed()):
                 # The lid was shut after the stream opened: the built-in mic
@@ -818,10 +922,17 @@ class PushToTalkApp:
                     return
             self._notice(SILENT_NOTICE.format(device=name))
             return
-        print(f"[rec] captured {seconds:.1f}s, transcribing...", flush=True)
+        print(f"[rec] captured {seconds:.1f}s (peak {peak:.2f}), "
+              f"transcribing...", flush=True)
         raw = self.transcriber.transcribe(audio)
+        t_stt = time.monotonic()
+        timing = getattr(self.transcriber, "last_timing", None) or {}
+        parts = ", ".join(f"{k} {v:.2f}s" for k, v in timing.items())
+        print(f"[stt] {t_stt - t_start:.2f}s"
+              + (f" ({parts})" if parts else ""), flush=True)
         if not raw:
             print("[stt] (nothing recognized)", flush=True)
+            self._missed()
             return
         if kind == "ask":
             # Same hallucination guard as dictation: don't send a
@@ -830,12 +941,15 @@ class PushToTalkApp:
             if not question:
                 print("[stt] (hallucination filtered, ask dropped)",
                       flush=True)
+                self._missed()
                 return
             self._handle_ask(question)
             return
         cleaned = clean_transcript(raw, self.config)
+        t_clean = time.monotonic()
         if not cleaned:
             print("[out] (empty after cleanup, nothing to inject)", flush=True)
+            self._missed()
             return
         print(f'[out] injecting into focused app: "{cleaned}"', flush=True)
         while self._active:
@@ -847,8 +961,52 @@ class PushToTalkApp:
         to_inject = cleaned
         if self.config["injection"].get("append_trailing_space", True):
             to_inject += " "  # keep a gap before the next dictation
-        inject_text(to_inject, self.config)
+        self.history.append(cleaned)
+        for t in (take or {}).get("threads", ()):
+            t.join(timeout=1.5)  # a busy app answers slowly; don't race it
+        target = (take or {}).get("target")
+        where = focus.restore(target) if target is not None else None
+        if target is None and (take or {}).get("nowhere"):
+            where = "gone"  # only Marvin was in front: no place to paste
+        if where == "gone":
+            # The app quit or would not come forward. Pasting now would send
+            # the words into whatever is in front; park them instead.
+            set_clipboard(to_inject)
+            print(f"[out] could not get back to {target or 'a text field'!r} — text left on "
+                  f"the clipboard", flush=True)
+            self._finished("clipboard")
+            self._notice(CLIPBOARD_NOTICE)
+            play_miss(self.config)
+            return
+        if where:
+            print(f"[out] target {target!r}: {where}", flush=True)
+        if target is not None and not getattr(target, "editable", True):
+            # No text field was seen there, so the paste may land nowhere:
+            # leave the words on the clipboard as well.
+            print("[out] no text field seen there, text also left on the "
+                  "clipboard", flush=True)
+            inject_text(to_inject, self.config, keep=True)
+        else:
+            inject_text(to_inject, self.config)
+        self._finished("done")
         play_done(self.config)
+        waited = (f", waited {t_start - self.busy_since:.2f}s in queue"
+                  if self.busy_since and t_start - self.busy_since > 0.3
+                  else "")
+        print(f"[out] done in {time.monotonic() - t_start:.2f}s "
+              f"(stt {t_stt - t_start:.2f}s, cleanup {t_clean - t_stt:.2f}s"
+              f"{waited})", flush=True)
+
+    def _warm_cleanup_model(self):
+        """Best-effort preload of the cleanup model (dictation start)."""
+        from . import ollama
+
+        cfg = self.config.get("cleanup", {})
+        if not cfg.get("enabled", True):
+            return
+        ollama.warm(cfg.get("ollama_url", "http://localhost:11434"),
+                    cfg.get("ollama_model", "gemma4:12b"),
+                    keep_alive=cfg.get("keep_alive", "12h"), timeout=10)
 
     def _warm_ask_model(self):
         """Best-effort preload of the answer model (called at ask-record start)."""
@@ -910,6 +1068,7 @@ class PushToTalkApp:
         else:
             self._remember_turn(question, answer)
         print(f'[ask] answer: "{answer}"', flush=True)
+        self._finished("done")
         if self._on_answer is not None:
             try:
                 self._on_answer(question, answer)
@@ -959,6 +1118,7 @@ class PushToTalkApp:
         import Quartz
         from pynput import keyboard
 
+        focus.watch()  # remember the last text field the user was in
         pressed = self._pressed  # shared with _wait_hotkey_released
 
         def intercept(event_type, event):
@@ -1007,16 +1167,23 @@ class PushToTalkApp:
             rmod = self._rmod
             if rmod is not None and key == rmod:
                 if not self._toggle and self._active:
-                    self._stop_recording()
+                    self._stop_recording("modifier up")
                 return
             # Releasing any key of the CURRENTLY-active combo ends a hold-mode
             # recording (idempotent: the intercept keyUp may have stopped it
             # already). Keyed to the active kind so the two hotkeys don't cross.
             if not self._toggle and self._active:
+                if self._active_trigger_vk is not None:
+                    # The take ends when the TRIGGER key comes up (event-tap
+                    # keyUp, with the watchdog polling the physical key as
+                    # backup). A finger slipping off Ctrl or Shift halfway
+                    # through a long sentence used to end it right there, and
+                    # the rest was spoken into a closed mic.
+                    return
                 combo = (self._ask_required if self._active_kind == "ask"
                          else self._required)
                 if k in combo:
-                    self._stop_recording()
+                    self._stop_recording(f"released {k}")
 
         print(f"Ready. Hold [{self.config['hotkey']['push_to_talk']}] "
               "to dictate.", flush=True)

@@ -1288,10 +1288,10 @@ def test_decode_audio_rejects_garbage(tmp_path):
 
 # ------------------------------------------------ Swedish STT (KB-Whisper)
 
-def _routed_transcriber(**kw):
-    """A Transcriber whose MLX decode is replaced by a recorder, so the routing
-    can be tested without loading a model. The fake reports Swedish unless the
-    caller forced another language, mimicking Whisper's auto-detect."""
+def _routed_transcriber(detected="sv", **kw):
+    """A Transcriber whose MLX work is replaced by recorders, so the routing
+    can be tested without loading a model. *detected* is what the language
+    pass reports for auto-detect."""
     from app.stt import Transcriber
 
     opts = {"model": "large-v3-turbo", "engine": "mlx", "language": None,
@@ -1302,63 +1302,84 @@ def _routed_transcriber(**kw):
 
     def fake_run(audio, model_name, language=None):
         calls.append((model_name, language))
-        t.last_language = language or t.language or "sv"
+        t.last_language = language or t.language
         t.last_model = model_name
         return f"text from {model_name}"
 
     t._run_mlx = fake_run
+    t._detect_language = lambda audio: (detected, 0.99)
     return t, calls
 
 
-def test_swedish_model_reroutes_detected_swedish():
-    """Auto-detect: the general model transcribes and detects, then Swedish
-    earns a second pass on KB-Whisper (whose text is what we return)."""
+def test_detected_swedish_is_one_decode_on_the_specialist():
+    """Auto-detect: a cheap language pass, then ONE decode on KB-Whisper —
+    not a full general-model transcription followed by a second one."""
     t, calls = _routed_transcriber()
     assert t.transcribe([0.0] * 16) == "text from kb-large"
-    assert calls == [("large-v3-turbo", None), ("kb-large", "sv")]
+    assert calls == [("kb-large", "sv")]
 
 
-def test_swedish_model_leaves_other_languages_alone():
-    """A non-Swedish detection must not pay for a second decode."""
-    t, calls = _routed_transcriber()
-    t._run_mlx = lambda audio, model_name, language=None: (
-        calls.append((model_name, language))
-        or setattr(t, "last_language", "en") or "hello"
-    )
-    assert t.transcribe([0.0] * 16) == "hello"
-    assert calls == [("large-v3-turbo", None)]
+def test_detected_english_decodes_once_with_the_language_forced():
+    t, calls = _routed_transcriber(detected="en")
+    assert t.transcribe([0.0] * 16) == "text from large-v3-turbo"
+    assert calls == [("large-v3-turbo", "en")]
 
 
 def test_forced_swedish_is_a_single_pass():
-    """Svenska in the Language menu is known up front — go straight to the
-    specialist rather than decoding twice."""
+    """Svenska in the Language menu is known up front — no detection."""
     t, calls = _routed_transcriber(language="sv")
+    t._detect_language = None  # must not be called
     assert t.transcribe([0.0] * 16) == "text from kb-large"
     assert calls == [("kb-large", "sv")]
 
 
 def test_forced_non_swedish_never_reroutes():
     t, calls = _routed_transcriber(language="en")
+    t._detect_language = None
     t.transcribe([0.0] * 16)
-    assert calls == [("large-v3-turbo", None)]
+    assert calls == [("large-v3-turbo", "en")]
 
 
 def test_swedish_model_off_uses_one_model_for_everything():
     t, calls = _routed_transcriber(swedish_model=None)
     assert t.transcribe([0.0] * 16) == "text from large-v3-turbo"
-    assert calls == [("large-v3-turbo", None)]
+    assert calls == [("large-v3-turbo", "sv")]
 
 
-def test_broken_swedish_model_keeps_the_general_transcript():
-    """A missing/broken KB-Whisper must never cost the user the transcript the
-    general model already produced — and stops being retried after two."""
+def test_pick_language_only_ever_returns_an_allowed_language():
+    """Short Swedish phrases used to come back as Arabic/Romanian/German
+    gibberish because all 99 languages were candidates."""
+    from app.stt import pick_language
+
+    allowed = ("sv", "en", "es")
+    assert pick_language({"ar": 0.6, "sv": 0.3, "en": 0.05}, allowed)[0] == "sv"
+    assert pick_language({"en": 0.97, "sv": 0.01}, allowed)[0] == "en"
+    assert pick_language({"es": 0.9, "sv": 0.05}, allowed)[0] == "es"
+    # Noise / a key tap: Whisper mumbles "en" at 0.2-0.4. That is not enough
+    # to leave the primary language, whose model stays silent on noise.
+    assert pick_language({"en": 0.36, "ru": 0.11, "sv": 0.004},
+                         allowed)[0] == "sv"
+
+
+def test_prompt_echo_is_recognised():
+    """On speechless audio Whisper reads the vocabulary prompt back."""
+    from app.stt import is_prompt_echo
+
+    prompt = "Vocabulary: Ollama, WhisperFlow, Sriracha, Chimichurri, claude."
+    assert is_prompt_echo("Sriracha, Chimichurri, claude.", prompt)
+    assert not is_prompt_echo("Claude.", prompt)          # one real word
+    assert not is_prompt_echo("Fråga Claude om Sriracha", prompt)
+
+
+def test_broken_swedish_model_falls_back_to_the_general_model():
+    """A missing/broken KB-Whisper must never cost the user the dictation —
+    and stops being retried after two failures."""
     t, calls = _routed_transcriber()
 
     def fake_run(audio, model_name, language=None):
         calls.append((model_name, language))
         if model_name == "kb-large":
             raise OSError("repo not found")
-        t.last_language = "sv"
         return "the general transcript"
 
     t._run_mlx = fake_run
@@ -1367,7 +1388,7 @@ def test_broken_swedish_model_keeps_the_general_transcript():
     assert t.transcribe([0.0] * 16) == "the general transcript"
     assert t.swedish_model is None           # two: disabled for the session
     t.transcribe([0.0] * 16)
-    assert calls[-1] == ("large-v3-turbo", None)  # no further retries
+    assert calls[-1] == ("large-v3-turbo", "sv")  # no further retries
 
 
 def test_swedish_models_are_reachable_repos():
@@ -1758,9 +1779,9 @@ def test_dictation_can_start_while_previous_take_transcribes():
 
     eng.transcriber.transcribe = slow_transcribe
     eng.recorder.start = lambda: starts.append(1)
-    eng.recorder.stop = lambda: np.ones(1600, dtype=np.float32)
+    eng.recorder.stop = lambda: np.ones(16000, dtype=np.float32)
 
-    with patch("app.hotkey.play_start"):
+    with patch("app.hotkey.play_start"), patch("app.hotkey.play_miss"):
         eng._start_recording("dictate")
         eng._stop_recording("take 1")
         for _ in range(100):               # wait for the worker to pick it up
@@ -1796,7 +1817,7 @@ def test_release_signals_thinking_immediately():
     eng.recorder.start = lambda: None
     eng.recorder.stop = lambda: np.zeros(0, dtype=np.float32)
 
-    with patch("app.hotkey.play_start"):
+    with patch("app.hotkey.play_start"), patch("app.hotkey.play_miss"):
         eng._start_recording("dictate")
         eng._stop_recording("test")
     assert states[-1] == "transcribing", states
@@ -1999,3 +2020,180 @@ def test_menu_shows_shortcuts_as_mac_glyphs():
 
     assert _pretty_combo("control + shift + a") == "⌃⇧A"
     assert _pretty_combo("option + space") == "⌥Space"
+
+
+# ------------------------------------------- take feedback / robustness
+
+def _bare_engine():
+    import numpy as np  # noqa: F401
+
+    from app.config import load_config as _lc
+    from app.hotkey import PushToTalkApp
+
+    app = PushToTalkApp.__new__(PushToTalkApp)
+    app.config = _lc()
+    app._active = False
+    app._on_status = None
+    app._on_notice = None
+    app._pressed = set()
+    return app
+
+
+def test_key_tap_is_ignored_and_reported_as_missed():
+    """A brushed hotkey (0.1 s) must never reach Whisper — it invents a word
+    for it ("B.") and types that into the document."""
+    import numpy as np
+
+    app = _bare_engine()
+    app.transcriber = type("T", (), {"transcribe": lambda self, a: 1 / 0})()
+    with patch("app.hotkey.play_miss") as miss:
+        app._process("dictate", np.full(1600, 0.1, dtype=np.float32), 0.1)
+    assert app.outcome == (1, "missed")
+    miss.assert_called_once()
+
+
+def test_nothing_recognised_is_reported_as_missed_not_silently_dropped():
+    import numpy as np
+
+    app = _bare_engine()
+    app.transcriber = type("T", (), {"transcribe": lambda self, a: "",
+                                     "last_timing": {}})()
+    with patch("app.hotkey.play_miss") as miss, \
+            patch("app.hotkey.inject_text") as inject:
+        app._process("dictate", np.full(16000, 0.1, dtype=np.float32), 1.0)
+    assert app.outcome == (1, "missed")
+    miss.assert_called_once()
+    inject.assert_not_called()
+
+
+def test_successful_take_reports_done():
+    import numpy as np
+
+    app = _bare_engine()
+    app.transcriber = type("T", (), {"transcribe": lambda self, a: "hej där",
+                                     "last_timing": {"decode": 0.2}})()
+    with patch("app.hotkey.play_done"), patch("app.hotkey.play_miss") as miss, \
+            patch("app.hotkey.inject_text") as inject:
+        app._process("dictate", np.full(16000, 0.1, dtype=np.float32), 1.0)
+    assert app.outcome == (1, "done")
+    inject.assert_called_once()
+    miss.assert_not_called()
+
+
+def test_llm_error_body_falls_back_to_rules_instead_of_losing_the_text(config):
+    """ollama.generate raises RuntimeError on an error body; that used to
+    escape clean_transcript and the whole dictation vanished."""
+    text = "öh det här är en ganska lång mening som ska gå via modellen nu"
+    with patch.object(cleanup.ollama, "generate",
+                      side_effect=RuntimeError("Ollama error: boom")):
+        out = cleanup.clean_transcript(text, config)
+    assert out.startswith("Det här är en ganska lång mening")
+
+
+def test_llm_wait_is_bounded_by_utterance_length(config):
+    seen = {}
+
+    def fake(prompt, **kw):
+        seen.update(kw)
+        return "ok"
+
+    text = " ".join(f"ord{i}" for i in range(20))
+    with patch.object(cleanup.ollama, "generate", side_effect=fake):
+        cleanup.clean_transcript(text, config)
+    assert seen["timeout"] == pytest.approx(4.0 + 0.06 * 20)
+
+
+# ------------------------------------------------ paste goes back to where
+# the user was typing
+
+def _deliver(app, take):
+    import numpy as np
+
+    app.transcriber = type("T", (), {"transcribe": lambda self, a: "hej där",
+                                     "last_timing": {}})()
+    app.history = __import__("collections").deque(maxlen=20)
+    with patch("app.hotkey.play_done"), patch("app.hotkey.play_miss"), \
+            patch("app.hotkey.inject_text") as inject, \
+            patch("app.hotkey.set_clipboard") as clip:
+        app._process("dictate", np.full(16000, 0.1, dtype=np.float32), 1.0,
+                     take)
+    return inject, clip
+
+
+def test_paste_returns_to_the_place_the_take_started_in():
+    """Clicking away while Marvin thinks used to send the text nowhere."""
+    app = _bare_engine()
+    target = object()
+    with patch("app.hotkey.focus.restore", return_value="restored") as restore:
+        inject, clip = _deliver(app, {"target": target})
+    restore.assert_called_once_with(target)
+    inject.assert_called_once()
+    clip.assert_not_called()
+    assert app.outcome == (1, "done")
+    assert list(app.history) == ["Hej där."]
+
+
+def test_unreachable_place_parks_the_text_on_the_clipboard():
+    """The app quit / won't come forward: never paste into a random window,
+    never lose the words."""
+    app = _bare_engine()
+    notices = []
+    app._on_notice = notices.append
+    with patch("app.hotkey.focus.restore", return_value="gone"):
+        inject, clip = _deliver(app, {"target": object()})
+    inject.assert_not_called()
+    clip.assert_called_once_with("Hej där. ")
+    assert app.outcome == (1, "clipboard")
+    assert notices and "urklipp" in notices[0]
+    assert list(app.history) == ["Hej där."]
+
+
+def test_release_only_retargets_to_a_real_text_field():
+    """An accidental click on a panel mid-sentence must not move the target;
+    clicking into a text box after pressing the hotkey must."""
+    app = _bare_engine()
+    mk = lambda editable: type("Tg", (), {"editable": editable})()  # noqa: E731
+    first, panel, box = mk(True), mk(False), mk(True)
+    take = {"target": None}
+    with patch("app.hotkey.focus.capture", return_value=first):
+        app._note_target(take, False)
+    with patch("app.hotkey.focus.capture", return_value=panel):
+        app._note_target(take, True)
+    assert take["target"] is first
+    with patch("app.hotkey.focus.capture", return_value=box):
+        app._note_target(take, True)
+    assert take["target"] is box
+
+
+def test_marvin_in_front_sends_the_text_to_the_last_text_field():
+    """A take that starts with Marvin himself as the active app used to be
+    pasted into Marvin and reported as done."""
+    app = _bare_engine()
+    mk = lambda **kw: type("Tg", (), kw)()  # noqa: E731
+    box = mk(editable=True, own=False)
+    me = mk(editable=False, own=True)
+    take = {"target": None}
+    with patch("app.hotkey.focus.capture", return_value=me), \
+            patch("app.hotkey.focus.last_place", return_value=box):
+        app._note_target(take, False)
+    assert take["target"] is box
+    # No text field ever seen: park the words, never paste into Marvin.
+    take = {"target": None}
+    with patch("app.hotkey.focus.capture", return_value=me), \
+            patch("app.hotkey.focus.last_place", return_value=None):
+        app._note_target(take, False)
+        app._note_target(take, True)
+    notices = []
+    app._on_notice = notices.append
+    inject, clip = _deliver(app, take)
+    inject.assert_not_called()
+    clip.assert_called_once_with("Hej där. ")
+    assert app.outcome == (1, "clipboard")
+
+
+def test_no_text_field_keeps_the_words_on_the_clipboard_too():
+    app = _bare_engine()
+    target = type("Tg", (), {"editable": False, "own": False})()
+    with patch("app.hotkey.focus.restore", return_value="same"):
+        inject, clip = _deliver(app, {"target": target})
+    assert inject.call_args.kwargs == {"keep": True}

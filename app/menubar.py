@@ -9,6 +9,7 @@ primary UI; the menu-bar title is a compact text fallback.
 import json
 import os
 import threading
+import time as _time
 from pathlib import Path
 
 import rumps
@@ -205,6 +206,7 @@ class MenuBarApp(rumps.App):
         # _drive_pill greys Marvin's model orb and swaps the status line, so
         # "still loading" never reads as "crashed".
         self._warming_shown = False
+        self._outcome_seen = 0
         self._status_ready = f"Hold {binding} to dictate"
         self.engine.prewarm()
         self._paused = False  # dictation paused via engine flag (not by stopping)
@@ -337,6 +339,15 @@ class MenuBarApp(rumps.App):
         if hasattr(self.pill, "set_progress") and prog != getattr(
                 self.pill, "progress", None):
             self.pill.set_progress(prog)
+        # Take feedback: how long the pending take has been worked on (the
+        # "Tänker… 3 s" counter) and the verdict of the one that just ended.
+        since = getattr(self.engine, "busy_since", None)
+        self.pill.busy_s = (_time.monotonic() - since) if since else None
+        seq, verdict = getattr(self.engine, "outcome", (0, None))
+        if seq != self._outcome_seen:
+            self._outcome_seen = seq
+            if verdict and hasattr(self.pill, "flash"):
+                self.pill.flash(verdict)
         # blocked shows as idle; paused = Marvin dozes off (sleep clip), else idle.
         if mode == "paused" and self.pill.style == "marvin":
             pill_mode = "sleep"
@@ -355,6 +366,16 @@ class MenuBarApp(rumps.App):
                 and not any(v > 0.001 for v in self.pill.levels)):
             return
         self.pill.tick(pill_mode, level)
+
+    def _copy_last_dictation(self):
+        """Put the most recent dictation on the clipboard — the way back
+        when a paste landed in the wrong place."""
+        if not self.engine.history:
+            return
+        from .injection import set_clipboard
+
+        set_clipboard(self.engine.history[-1])
+        self._park_notice("Senaste dikteringen ligger i urklipp. Tryck Cmd+V.")
 
     def _pill_clicked(self):
         """Single click on Marvin. While he's talking it means "shut up" —
@@ -477,7 +498,8 @@ class MenuBarApp(rumps.App):
         self._skin_items = {}
         current_skin = self.config.get("ui", {}).get("marvin_skin", "B")
         for label, key in (("B — Stoned", "B"), ("A — Clean", "A"),
-                           ("G — Plush", "G")):
+                           ("G — Plush", "G"),
+                           ("R — Robot under the wool", "R")):
             it = rumps.MenuItem(label, callback=self._make_skin_cb(key))
             it.state = 1 if key == current_skin else 0
             self._skin_items[key] = it
@@ -862,6 +884,12 @@ class MenuBarApp(rumps.App):
         ask_binding = self.config.get("hotkey", {}).get("ask", "control + shift + a")
         add(f"Ask Marvin…  ({_pretty_combo(ask_binding)})",
             lambda: self._ask_prompt(), menu, icon="bubble.left.and.bubble.right")
+        last = self.engine.history[-1] if self.engine.history else None
+        add("Copy last dictation" + (
+                f"  ·  “{last[:28]}{'…' if len(last) > 28 else ''}”"
+                if last else ""),
+            lambda: self._copy_last_dictation(), menu,
+            enabled=last is not None, icon="doc.on.clipboard")
         add("Transcribe audio file…",
             lambda: self._pick_files_to_transcribe(), menu, icon="waveform")
         sep()
@@ -882,7 +910,8 @@ class MenuBarApp(rumps.App):
         if cur_style == "marvin":
             sep(look_sub)
             cur_skin = self.config.get("ui", {}).get("marvin_skin", "B")
-            for key, label in (("B", "Stoned"), ("A", "Clean"), ("G", "Plush")):
+            for key, label in (("B", "Stoned"), ("A", "Clean"), ("G", "Plush"),
+                               ("R", "Robot")):
                 add(label, (lambda k=key: self._apply_skin(k)), look_sub,
                     state=(key == cur_skin))
         sep()

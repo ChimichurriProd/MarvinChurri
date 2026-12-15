@@ -13,7 +13,8 @@ Both bias toward custom-vocabulary terms via initial_prompt.
 Swedish gets a specialist: see SWEDISH_MODELS and Transcriber.swedish_model.
 """
 
-import concurrent.futures
+import re
+import sys
 
 # config model name -> mlx-community HF repo
 _MLX_REPOS = {
@@ -33,6 +34,76 @@ _MLX_REPOS = {
 SWEDISH_MODELS = ("kb-small", "kb-large")
 
 
+# Languages dictation is expected in, most likely first. Auto-detect only ever
+# picks one of these: letting Whisper choose among all 99 turned short Swedish
+# phrases into Arabic/Romanian/German gibberish ("Du kan läsa mejlet" -> "Läsa
+# meelet", detected "ar" — real log, 2026-12-14).
+DEFAULT_LANGUAGES = ("sv", "en", "es")
+
+# A non-primary language must win this clearly. Measured: real speech scores
+# 0.96-0.99 for its language; a key tap, room noise or the start cue leaking
+# into the mic scores 0.2-0.4 "en". Below the bar the take goes to the primary
+# language's model, which answers noise with nothing instead of inventing
+# words (turbo looped "title title title…" for 1.5 s on the same audio).
+LANG_CONFIDENCE = 0.6
+
+
+def pick_language(probs, allowed, confidence=LANG_CONFIDENCE):
+    """Choose a language from Whisper's probabilities, restricted to *allowed*
+    (first entry = primary). Returns (language, its probability)."""
+    allowed = [a for a in (allowed or DEFAULT_LANGUAGES) if a]
+    primary = allowed[0]
+    best = max(allowed, key=lambda a: probs.get(a, 0.0))
+    p = float(probs.get(best, 0.0))
+    if best != primary and p < confidence:
+        return primary, float(probs.get(primary, 0.0))
+    return best, p
+
+
+def is_prompt_echo(text, prompt):
+    """True when *text* is just a piece of the vocabulary prompt read back.
+    Whisper does that on audio with no speech in it ("Sriracha, Chimichurri,
+    claude." from two seconds of room noise — measured). One word is kept: a
+    dictated lone "Claude" is real."""
+    words = re.findall(r"[^\W_]+", (text or "").lower())
+    if len(words) < 2 or not prompt:
+        return False
+    vocab = re.findall(r"[^\W_]+", prompt.lower())
+    n = len(words)
+    return any(vocab[i:i + n] == words for i in range(len(vocab) - n + 1))
+
+
+def _install_model_cache():
+    """Keep EVERY Whisper model loaded, not just the last one used.
+
+    mlx-whisper's ModelHolder caches a single model, so alternating between
+    the general and the Swedish model reloaded 1.6 GB from disk on every
+    Swedish dictation: +0.25 s when the files are in the page cache, seconds
+    when After Effects has pushed them out. Returns the transcribe module.
+    """
+    import mlx_whisper  # noqa: F401  (lazy: pulls in MLX)
+
+    mod = sys.modules["mlx_whisper.transcribe"]
+    if getattr(mod.ModelHolder, "_keeps_all", False):
+        return mod
+
+    class _Models:
+        _keeps_all = True
+        _loaded = {}
+
+        @classmethod
+        def get_model(cls, model_path, dtype):
+            key = (model_path, str(dtype))
+            model = cls._loaded.get(key)
+            if model is None:
+                model = cls._loaded[key] = mod.load_model(model_path,
+                                                          dtype=dtype)
+            return model
+
+    mod.ModelHolder = _Models
+    return mod
+
+
 def build_initial_prompt(terms):
     """Turn a vocabulary term list into a Whisper initial_prompt string.
 
@@ -50,7 +121,7 @@ class Transcriber:
 
     def __init__(self, model="large-v3-turbo", engine="mlx", language=None,
                  vad_filter=True, device="cpu", compute_type="int8",
-                 initial_prompt=None, swedish_model=None):
+                 initial_prompt=None, swedish_model=None, languages=None):
         self.model_name = model
         self.engine = engine
         self.language = language or None  # None/"" -> auto-detect per utterance
@@ -61,6 +132,9 @@ class Transcriber:
         # KB-Whisper name (see SWEDISH_MODELS) to handle Swedish with, or None
         # for "one model for every language". MLX engine only.
         self.swedish_model = swedish_model or None
+        # Auto-detect candidates, primary first (see DEFAULT_LANGUAGES).
+        self.languages = tuple(languages or DEFAULT_LANGUAGES)
+        self.last_timing = {}  # seconds per stage of the last transcription
         self._fw_model = None  # faster-whisper instance (lazy)
         self._mlx_pool = None  # single-thread executor for MLX (lazy)
         self._mlx_fails = 0    # consecutive MLX failures -> auto-disable
@@ -139,41 +213,58 @@ class Transcriber:
         run = lambda model, lang=None: pool.submit(  # noqa: E731
             self._run_mlx, audio, model, lang
         ).result()
+        self.last_timing = {}
 
-        # Swedish routing. The language is either known up front (the user
-        # forced Svenska -> straight to the specialist, one pass) or not (auto
-        # -detect -> the general model transcribes AND detects, and a Swedish
-        # verdict earns a second pass on KB-Whisper). Only Swedish utterances
-        # pay for the second decode; everything else is unchanged.
-        if self._use_swedish_model():
-            if self.language == "sv":
+        language = self.language
+        if language is None:
+            # One cheap pass (~0.08 s) decides the language, restricted to the
+            # ones the user dictates in; then exactly ONE decode on the right
+            # model. Before, the general model transcribed everything just to
+            # learn the language and Swedish was then decoded a second time.
+            language, p = pool.submit(self._detect_language, audio).result()
+            print(f"[stt] language: {language} (p={p:.2f})", flush=True)
+        if language == "sv" and self.swedish_model:
+            try:
                 return run(self.swedish_model, "sv")
-            text = run(self.model_name)
-            if text and self.last_language == "sv":
-                try:
-                    return run(self.swedish_model, "sv")
-                except Exception as exc:
-                    # A broken/missing Swedish model must never lose the
-                    # transcript we already have — keep the general one.
-                    self._sv_fails += 1
-                    print(f"[stt] {self.swedish_model} failed "
-                          f"({type(exc).__name__}: {exc}); keeping "
-                          f"{self.model_name}", flush=True)
-                    if self._sv_fails >= 2:
-                        print("[stt] disabling the Swedish model for this "
-                              "session", flush=True)
-                        self.swedish_model = None
-            return text
-        return run(self.model_name)
+            except Exception as exc:
+                # A broken/missing Swedish model must never cost the
+                # dictation — the general model handles Swedish too.
+                self._sv_fails += 1
+                print(f"[stt] {self.swedish_model} failed "
+                      f"({type(exc).__name__}: {exc}); using "
+                      f"{self.model_name}", flush=True)
+                if self._sv_fails >= 2:
+                    print("[stt] disabling the Swedish model for this "
+                          "session", flush=True)
+                    self.swedish_model = None
+        return run(self.model_name, language)
 
-    def _use_swedish_model(self):
-        """Swedish routing is on when a KB-Whisper model is configured and the
-        language could still be Swedish (a forced en/es never reroutes)."""
-        return bool(self.swedish_model) and self.language in (None, "sv")
+    def _detect_language(self, audio):
+        """(language, probability) for *audio*, from the general model's
+        language head, limited to self.languages. Runs on the MLX worker."""
+        import time
+
+        import mlx.core as mx
+
+        t0 = time.monotonic()
+        mod = _install_model_cache()
+        repo = _MLX_REPOS.get(self.model_name, _MLX_REPOS["large-v3-turbo"])
+        model = mod.ModelHolder.get_model(repo, mx.float16)
+        mel = mod.log_mel_spectrogram(audio, n_mels=model.dims.n_mels,
+                                      padding=mod.N_SAMPLES)
+        segment = mod.pad_or_trim(mel, mod.N_FRAMES, axis=-2).astype(mx.float16)
+        _, probs = model.detect_language(segment)
+        picked = pick_language(probs, self.languages)
+        self.last_timing["detect"] = time.monotonic() - t0
+        return picked
 
     def _run_mlx(self, audio, model_name, language=None):
+        import time
+
         import mlx_whisper  # lazy: pulls in MLX
 
+        _install_model_cache()
+        t0 = time.monotonic()
         repo = _MLX_REPOS.get(model_name, _MLX_REPOS["large-v3-turbo"])
         language = language or self.language
         # Dictation utterances are independent — never seed a window with the
@@ -181,13 +272,19 @@ class Transcriber:
         # 30s window poison every following window (Whisper keeps the last
         # decode even when all temperature fallbacks fail its quality checks;
         # cleanup.collapse_repeats is the net for loops within a window).
-        opts = {"path_or_hf_repo": repo, "condition_on_previous_text": False}
+        # Three temperatures instead of six: each failed attempt on a
+        # hopeless take (noise, a key tap) is a full decode of waiting.
+        opts = {"path_or_hf_repo": repo, "condition_on_previous_text": False,
+                "temperature": (0.0, 0.4, 0.8)}
         if self.initial_prompt:
             opts["initial_prompt"] = self.initial_prompt
         if language:
             opts["language"] = language
         result = mlx_whisper.transcribe(audio, **opts)
         text = (result.get("text") or "").strip()
+        if is_prompt_echo(text, self.initial_prompt):
+            print(f"[stt] dropped vocabulary echo: {text!r}", flush=True)
+            text, result = "", {"segments": []}
         self.last_language = language or result.get("language")
         self.last_model = model_name
         self.last_segments = [
@@ -196,8 +293,7 @@ class Transcriber:
             for s in result.get("segments", [])
             if (s.get("text") or "").strip()
         ]
-        if language is None and text:
-            print(f"[stt] detected language: {result.get('language')}", flush=True)
+        self.last_timing["decode"] = time.monotonic() - t0
         return text
 
     # ------------------------------------------------------ faster-whisper (CPU)

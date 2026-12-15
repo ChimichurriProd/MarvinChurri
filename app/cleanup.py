@@ -158,16 +158,27 @@ def clean_transcript(text, config):
         # Latency rule: short utterances skip the LLM entirely.
         result = strip_fillers(text)
     else:
+        # The LLM only polishes; waiting on it must never feel like a hang.
+        # Normal is ~1 s plus ~0.03 s per word; when the GPU is busy (After
+        # Effects rendering) give it a few times that, then ship the
+        # rule-cleaned text instead. The configured timeout stays the cap.
+        timeout = min(float(cfg["timeout_seconds"]), 4.0 + 0.06 * word_count)
         try:
             result = ollama_clean(
                 text,
                 ollama_url=cfg["ollama_url"],
                 ollama_model=cfg["ollama_model"],
-                timeout=cfg["timeout_seconds"],
-                keep_alive=cfg.get("keep_alive", "30m"),
+                timeout=timeout,
+                keep_alive=cfg.get("keep_alive", "12h"),
             )
-        except (requests.RequestException, KeyError, ValueError):
-            # Ollama down/misconfigured: degrade to rules, never block.
+            if not result:
+                raise ValueError("empty reply")
+        except (requests.RequestException, KeyError, ValueError,
+                RuntimeError) as exc:
+            # Ollama down, slow, misconfigured or answering with an error
+            # body: degrade to rules, never block and never lose the text.
+            print(f"[cleanup] LLM skipped ({type(exc).__name__}: "
+                  f"{str(exc)[:80]}) — rule cleanup instead", flush=True)
             result = strip_fillers(text)
 
     # Custom-vocabulary corrections win over whatever STT/LLM produced.

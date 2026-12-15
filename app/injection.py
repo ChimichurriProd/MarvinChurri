@@ -38,6 +38,13 @@ def _set_clipboard_text(text):
     subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
 
 
+def set_clipboard(text):
+    """Leave *text* on the clipboard (no paste): the fallback when there is
+    nowhere safe to paste it."""
+    _require_macos()
+    _set_clipboard_text(text)
+
+
 _KVK_ANSI_V = 9  # macOS virtual keycode for the V key
 
 
@@ -96,15 +103,19 @@ def inject_type(text, char_delay_ms=5):
             time.sleep(delay)
 
 
-def inject_text(text, config):
-    """Dispatch to the configured delivery method."""
+def inject_text(text, config, keep=False):
+    """Dispatch to the configured delivery method. *keep* leaves the text on
+    the clipboard afterwards (used when the paste may not have landed)."""
     if not text:
         return
     cfg = config["injection"]
     method = cfg["delivery_method"]
     if method == "clipboard":
-        inject_clipboard(text, restore_clipboard=cfg["restore_clipboard"])
+        inject_clipboard(
+            text, restore_clipboard=cfg["restore_clipboard"] and not keep)
     elif method == "type":
         inject_type(text, char_delay_ms=cfg["type_char_delay_ms"])
+        if keep:
+            _set_clipboard_text(text)
     else:
         raise ValueError(f"Unknown delivery_method: {method!r}")

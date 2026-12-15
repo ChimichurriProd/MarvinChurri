@@ -37,3 +37,12 @@ def play_done(config):
     cues = config.get("sound_cues", {})
     if cues.get("enabled", True):
         _play(cues.get("done", "Pop"))
+
+
+def play_miss(config):
+    """Cue when a take produced nothing (tap, silence, nothing recognized) —
+    deliberately a different sound from "done", so you know to say it again
+    without looking."""
+    cues = config.get("sound_cues", {})
+    if cues.get("enabled", True):
+        _play(cues.get("miss", "Funk"))
