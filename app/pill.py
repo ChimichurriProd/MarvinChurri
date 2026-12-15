@@ -258,6 +258,15 @@ try:
                     img = NSImage.alloc().initWithContentsOfFile_(str(f))
                     if img is not None:
                         imgs.append(img)
+                oj = sub / "order.json"
+                if imgs and oj.exists():
+                    # Playback order over the stored frames (a frame may be
+                    # shown several times: rise, hold, fall back).
+                    try:
+                        imgs = [imgs[i] for i in json.loads(oj.read_text())
+                                if 0 <= i < len(imgs)]
+                    except Exception:
+                        pass
                 if imgs:
                     clips[sub.name] = imgs
                     ej = sub / "eyes.json"
@@ -455,7 +464,8 @@ try:
                     if c.reactive:
                         self._draw_ground_shadow(c, w, h)
                     self._draw_orb_layer(c, w, h, behind=True)
-                    if c.reactive and c.ambient is not None:
+                    if (c.reactive and c.ambient is not None
+                            and c._oneshot not in getattr(c, "clip_scale", {})):
                         self._draw_marvin_tinted(c, w, h)
                     else:
                         self._draw_marvin_image(c, w, h)  # flipbook / still
@@ -536,17 +546,24 @@ try:
             rx, ry, rw, rh = m, m, w - 2 * m, h - 2 * m
             rect = NSMakeRect(rx, ry, rw, rh)
 
-            img, eyes, nxt, frac = self._front_frame(c)
+            img, eyes, nxt, frac, scale = self._front_frame(c)
             if img is None:
                 return
-            old = c._fade_img
+            if scale != 1.0:
+                # Grow about the head's centre in the frame (0.50, 0.52), so
+                # the head stays put and only the aura reaches further out.
+                rect = NSMakeRect(rx + rw * 0.5 * (1.0 - scale),
+                                  ry + rh * 0.52 * (1.0 - scale),
+                                  rw * scale, rh * scale)
+                eyes = None
+            old, old_rect = c._fade_img or (None, None)
             fade = c._fade - c._sub / _FADE_TICKS
             if fade > 0.0 and old is not None and old is not img:
                 # Cross-dissolve from the last frame of what he was doing:
                 # the new pose fades in over the old one, then the old one
                 # fades out underneath, so he is never see-through mid-way.
                 p = 1.0 - fade
-                self._blit(old, rect, min(1.0, 2.0 * (1.0 - p)))
+                self._blit(old, old_rect, min(1.0, 2.0 * (1.0 - p)))
                 self._blit(img, rect, min(1.0, 2.0 * p))
             else:
                 img.drawInRect_(rect)  # simple draw is flip-safe and opaque
@@ -554,7 +571,7 @@ try:
                     # Between two source frames: blend toward the next one,
                     # so motion glides instead of stepping frame to frame.
                     self._blit(nxt, rect, frac)
-            c._shown = img
+            c._shown = (img, rect)
 
             # His eyes pulse with a voice: yours while he listens, his own
             # while he speaks.
@@ -578,7 +595,8 @@ try:
                 nxt = frames[fi + 1] if fi + 1 < len(frames) else None
                 return (frames[fi],
                         (seq[fi] if seq and fi < len(seq) else None),
-                        nxt, pos - fi)
+                        nxt, pos - fi,
+                        float(getattr(c, "clip_scale", {}).get(name, 1.0)))
 
             # A one-shot gesture (wake/spin/react) overrides everything.
             if c._oneshot and c._oneshot in c.clips:
@@ -589,12 +607,14 @@ try:
                 kf = max(-1.0, min(1.0, c._gaze)) * 20 + 20
                 lo = min(39, int(kf))
                 a, b = c.gaze_table[lo], c.gaze_table[lo + 1]
-                img, eyes, _, _ = at("gaze", a)
-                return img, eyes, (c.clips["gaze"][b] if 0 < abs(b - a) <= 3 else None), kf - lo
+                img, eyes, _, _, sc = at("gaze", a)
+                return (img, eyes,
+                        (c.clips["gaze"][b] if 0 < abs(b - a) <= 3 else None),
+                        kf - lo, sc)
             name = c._active_clip_name(c.mode)
             if name and c.clips.get(name):
                 return at(name, c._clip_f + c._sub * c._clip_dir * 0.8)
-            return c.center, None, None, 0.0
+            return c.center, None, None, 0.0, 1.0
 
         @objc.python_method
         def _blit(self, img, rect, alpha):
@@ -1163,6 +1183,7 @@ try:
             self.back = None
             self.clips, self.clip_eyes = {}, {}
             self.back_eyes = _BACK_EYES
+            self.clip_scale = {}
             self.reactive = False   # skin opts in via meta.json
             self.ambient = None     # smoothed (r, g, b) behind him
             self._ambient_goal = None
@@ -1301,6 +1322,9 @@ try:
             self.back = _load_marvin_back(base)
             self.clips, self.clip_eyes = _load_marvin_clips(base)
             meta = _load_marvin_meta(base)
+            # Clips framed with a smaller head (room for an aura) are drawn
+            # this much larger, so the head keeps its size on screen.
+            self.clip_scale = dict(meta.get("clip_scale") or {})
             er = meta.get("eye_rgb")
             self.eye_rgb = tuple(er) if er else (0.60, 1.0, 0.45)
             be = meta.get("back_eyes")
@@ -1537,7 +1561,7 @@ try:
             if mode == "idle" and self._oneshot is None and self._idle_gestures:
                 self._idle_gesture_t -= 1
                 if self._idle_gesture_t <= 0:
-                    self.play_oneshot(random.choice(self._idle_gestures))
+                    self.play_oneshot(self._pick_idle_gesture())
                     self._idle_gesture_t = random.randint(300, 700)
             elif mode != "idle":
                 self._idle_gesture_t = random.randint(300, 700)
@@ -1588,6 +1612,16 @@ try:
                     self._fade_img = None
             self._tick_orb(mode)
             self._render()
+
+        def _pick_idle_gesture(self):
+            """A random idle gesture. The big aura emotes are a rare treat
+            (about one pick in twelve), not something that goes off every
+            minute while the user is trying to work."""
+            loud = [g for g in self._idle_gestures if g in self.clip_scale]
+            calm = [g for g in self._idle_gestures if g not in self.clip_scale]
+            if loud and (not calm or random.random() < 1.0 / 12.0):
+                return random.choice(loud)
+            return random.choice(calm)
 
         def _gazing(self):
             return bool(self.mode == "idle" and self.gaze_table
@@ -1717,7 +1751,7 @@ try:
                     self.play_oneshot(name)
                     return
             if self._idle_gestures:
-                self.play_oneshot(random.choice(self._idle_gestures))
+                self.play_oneshot(self._pick_idle_gesture())
 
         def play_oneshot(self, name):
             """Trigger a gesture clip to play through once (no-op if absent)."""

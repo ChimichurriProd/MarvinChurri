@@ -107,6 +107,90 @@ def key_wool(img):
     return Image.fromarray(out, "RGBA")
 
 
+# Aura clips (<clips>/aura/*.mp4): emotes with fire or light that reaches far
+# outside the head. Generated from a keyframe with a SMALLER head
+# (frame_marvin.py --head 0.40) so the effect has room, stored larger, and
+# drawn larger by the pill so the head keeps its on-screen size.
+AURA_HEAD = 0.40
+NORMAL_HEAD = 0.66
+AURA_SCALE = NORMAL_HEAD / AURA_HEAD
+
+
+def key_aura(img):
+    """Key a glowing frame on black to true alpha.
+
+    Light was added to black, so how bright a pixel is IS how much of it
+    there is: a flame tongue is as opaque as it is bright, and fades to
+    nothing where it fades to black. Only the thick bright body (the head)
+    is forced opaque, so the dark gaps in the knit stay solid. Colours are
+    un-premultiplied, so a thin flame keeps its hue instead of going grey,
+    and the whole frame is feathered to zero at its border: nothing can end
+    in a straight cut, whatever the model painted near the edge."""
+    a = np.asarray(img.convert("RGB")).astype(np.float32)
+    v = a.max(axis=2)
+    glow = np.clip((v - 6.0) / 150.0, 0.0, 1.0) ** 0.8
+    # The body is the bright mass: wool, and flame cores bright enough to
+    # be opaque anyway. Dark shadows inside it (knit gaps, under a spike)
+    # are small enclosed holes and are filled; the big dark pockets between
+    # spikes and flames are background seen through the fire and are not.
+    k = max(1, int(round(v.shape[1] / 500.0)))
+    body = binary_closing(v > 95, iterations=k)
+    holes = binary_fill_holes(body) & ~body
+    lbl, n = label(holes)
+    if n:
+        sizes = np.bincount(lbl.ravel())
+        small = sizes < (0.035 * v.shape[1]) ** 2
+        small[0] = False
+        body |= small[lbl]
+    lbl, n = label(body)
+    if n:
+        sizes = np.bincount(lbl.ravel())
+        sizes[0] = 0
+        body = lbl == sizes.argmax()
+    solid = np.clip((distance_transform_edt(body) - 1.0 * k) / (2.0 * k),
+                    0.0, 1.0)
+    alpha = np.maximum(glow, solid)
+    h, w = v.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+    edge = np.minimum(np.minimum(xx, w - 1 - xx), np.minimum(yy, h - 1 - yy))
+    t = np.clip(edge / (0.10 * w), 0.0, 1.0)
+    alpha = gaussian_filter(alpha, 0.6) * (t * t * (3.0 - 2.0 * t))
+    # Light keeps its hue at full brightness and lets alpha carry how much
+    # of it there is; otherwise a faint flame turns into brown smoke on a
+    # light desktop. The solid body keeps its photographed colours.
+    lit = a / np.maximum(v, 1.0)[..., None] * 255.0
+    rgb = np.clip(lit + (a - lit) * solid[..., None], 0, 255)
+    out = np.dstack([rgb, alpha * 255.0]).astype(np.uint8)
+    return Image.fromarray(out, "RGBA")
+
+
+def build_aura(mp4, dest, hold=14, hold_loops=2):
+    """One aura emote from a one-way clip (normal -> powered up): rise, hold
+    the peak (its last frames back and forth), then fall back at double
+    speed. Frames are stored once; order.json is the playback order."""
+    name = mp4.stem
+    size = int(round(SIZE * AURA_SCALE / 2) * 2)
+    frames = []
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(mp4),
+                        "-fps_mode", "passthrough", f"{td}/f_%04d.png"], check=True)
+        for f in sorted(Path(td).glob("f_*.png"))[::2][:61]:
+            frames.append(shrink(key_aura(Image.open(f)), size))
+    lo, _ = active_span(frames, frames[0], frames[-1])
+    frames = frames[lo:]
+    n = len(frames)
+    hold = min(hold, n - 1)
+    peak = list(range(n - 1, n - 1 - hold, -1)) + list(range(n - hold, n))
+    order = list(range(n)) + peak * hold_loops + list(range(n - 1, -1, -2))
+    if order[-1] != 0:
+        order.append(0)
+    write_clip(dest, name, frames, eyes=False)
+    (dest / name / "order.json").write_text(json.dumps(order))
+    print(f"{name}: aura, {size}px, plays {len(order)} frames "
+          f"(skipped {lo} idle at the start)")
+    return name
+
+
 def shrink(img, size=None):
     """Downscale RGBA with premultiplied alpha, so transparent black never
     bleeds a dark edge into the result."""
@@ -162,11 +246,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("clips")
     ap.add_argument("--skin", default="R")
+    ap.add_argument("--aura-only", action="store_true",
+                    help="only (re)build the emotes in <clips>/aura/")
     args = ap.parse_args()
     src = Path(args.clips)
     dest = (Path(__file__).resolve().parent.parent / "assets" / "marvin"
             / "_skins" / args.skin)
     dest.mkdir(parents=True, exist_ok=True)
+
+    auras = [build_aura(m, dest) for m in sorted((src / "aura").glob("*.mp4"))]
+    meta_path = dest / "meta.json"
+    if args.aura_only:
+        meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+        meta["clip_scale"] = {n: round(AURA_SCALE, 4) for n in auras}
+        meta_path.write_text(json.dumps(meta))
+        print(f"skin {args.skin} -> {dest} (aura only)")
+        return
 
     cache = {}
     for mp4 in sorted(src.glob("*.mp4")):
@@ -219,7 +314,9 @@ def main():
         be = eye_centres(back)
         if be:
             (dest / "meta.json").write_text(json.dumps(
-                {"back_eyes": be, "reactive": True, "eye_rgb": [0.88, 1.0, 0.58]}))
+                {"back_eyes": be, "reactive": True,
+                 "eye_rgb": [0.88, 1.0, 0.58],
+                 "clip_scale": {n: round(AURA_SCALE, 4) for n in auras}}))
     print(f"skin {args.skin} -> {dest}")
 
 
