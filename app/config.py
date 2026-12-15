@@ -14,6 +14,8 @@ DEFAULTS = {
         # language on auto-detect this costs a second decode on Swedish
         # utterances only — see stt.Transcriber._transcribe_mlx. MLX only.
         "swedish_model": "kb-large",
+        # Auto-detect picks among these only, primary first (see stt.py).
+        "languages": ["sv", "en", "es"],
         "vad_filter": True,           # faster-whisper only
         "device": "cpu",              # faster-whisper only
         "compute_type": "int8",       # faster-whisper only
@@ -27,7 +29,7 @@ DEFAULTS = {
         "ollama_model": "gemma4:12b",
         "skip_llm_under_words": 10,
         "timeout_seconds": 30,
-        "keep_alive": "30m",  # keep the LLM resident to avoid cold-load stalls
+        "keep_alive": "12h",  # keep the LLM resident to avoid cold-load stalls
     },
     "hotkey": {
         "push_to_talk": "control + shift + space",
@@ -128,6 +130,7 @@ DEFAULTS = {
         "enabled": True,
         "start": "Tink",  # any name from /System/Library/Sounds
         "done": "Pop",
+        "miss": "Funk",   # a take that produced nothing: say it again
     },
     "tts": {
         # Marvin's voice engines (app/tts.py). "auto" keeps English lines on
