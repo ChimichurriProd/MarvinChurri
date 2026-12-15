@@ -2197,3 +2197,22 @@ def test_no_text_field_keeps_the_words_on_the_clipboard_too():
     with patch("app.hotkey.focus.restore", return_value="same"):
         inject, clip = _deliver(app, {"target": target})
     assert inject.call_args.kwargs == {"keep": True}
+
+
+def test_speech_envelope_follows_the_rendered_audio():
+    """Marvin's eyes read his own voice from the audio he is playing."""
+    import numpy as np
+    from app import tts
+
+    rate = 1000
+    audio = np.concatenate([np.zeros(500), np.ones(500) * 0.5]).astype("f4")
+    start, step, values = tts._envelope(audio, rate, step=0.1, latency=0.0)
+    assert len(values) == 10
+    assert values[0] == 0.0 and values[-1] == pytest.approx(1.0)
+    sp = tts.Speaker.__new__(tts.Speaker)
+    sp._env = None
+    assert sp.level() == 0.0
+    sp._env = (start - 0.75, step, values)   # 0.75 s into the line
+    assert sp.level() == pytest.approx(1.0)
+    sp._env = (start - 5.0, step, values)    # past the end
+    assert sp.level() == 0.0

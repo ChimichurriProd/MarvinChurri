@@ -52,6 +52,7 @@ _BACK_EYE_RGB = (0.37, 0.88, 1.0)   # cyan bloom for the oracle's voice glow
 # Reactive skins (meta.json "reactive": true) sit IN the desktop: a soft
 # shadow under the head, a tint toward whatever colour is behind him, and a
 # glance toward the mouse pointer when it moves (scrubbing the "gaze" clip).
+_FADE_TICKS = 5          # cross-dissolve between clips (0.25 s)
 _AMBIENT_EVERY = 30      # ticks between background samples (1.5 s)
 _AMBIENT_TINT = 0.34     # strength of the surround tint at the head's rim
 _GAZE_REACH = 520.0      # px of pointer distance for a full head turn
@@ -535,41 +536,70 @@ try:
             rx, ry, rw, rh = m, m, w - 2 * m, h - 2 * m
             rect = NSMakeRect(rx, ry, rw, rh)
 
-            # A one-shot gesture (wake/spin/react) overrides everything.
-            if c._oneshot and c._oneshot in c.clips:
-                frames = c.clips[c._oneshot]
-                frames[min(len(frames) - 1, int(c._oneshot_f))].drawInRect_(rect)
-                return
-
-            name = c._active_clip_name(c.mode)
-            clip = c.clips.get(name) if name else None
-            fi = 0
-            if (c.mode == "idle" and c.gaze_table and abs(c._gaze) > 0.1
-                    and "gaze" in c.clips):
-                # Glancing at the pointer: scrub the head-turn clip.
-                k = int(round(max(-1.0, min(1.0, c._gaze)) * 20)) + 20
-                gz = c.clips["gaze"]
-                gz[min(len(gz) - 1, c.gaze_table[k])].drawInRect_(rect)
-                return
-            if clip:
-                fi = max(0, min(len(clip) - 1, int(c._clip_f)))
-                img = clip[fi]
-            else:
-                img = c.center
+            img, eyes, nxt, frac = self._front_frame(c)
             if img is None:
                 return
-            img.drawInRect_(rect)  # simple draw is flip-safe and opaque
+            old = c._fade_img
+            fade = c._fade - c._sub / _FADE_TICKS
+            if fade > 0.0 and old is not None and old is not img:
+                # Cross-dissolve from the last frame of what he was doing:
+                # the new pose fades in over the old one, then the old one
+                # fades out underneath, so he is never see-through mid-way.
+                p = 1.0 - fade
+                self._blit(old, rect, min(1.0, 2.0 * (1.0 - p)))
+                self._blit(img, rect, min(1.0, 2.0 * p))
+            else:
+                img.drawInRect_(rect)  # simple draw is flip-safe and opaque
+                if nxt is not None and frac > 0.03:
+                    # Between two source frames: blend toward the next one,
+                    # so motion glides instead of stepping frame to frame.
+                    self._blit(nxt, rect, frac)
+            c._shown = img
 
-            level = c.levels[-1] if c.levels else 0.0
-            if c.mode == "recording" and level > 0.05 and name:
-                eyes_seq = c.clip_eyes.get(name)
-                if eyes_seq and fi < len(eyes_seq):
-                    NSGraphicsContext.saveGraphicsState()
-                    NSBezierPath.bezierPathWithOvalInRect_(
-                        NSMakeRect(w * 0.02, h * 0.02, w * 0.96, h * 0.96)
-                    ).addClip()
-                    self._eye_glow(rx, ry, rw, rh, eyes_seq[fi], level)
-                    NSGraphicsContext.restoreGraphicsState()
+            # His eyes pulse with a voice: yours while he listens, his own
+            # while he speaks.
+            if c._glow > 0.05 and eyes:
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath.bezierPathWithOvalInRect_(
+                    NSMakeRect(w * 0.02, h * 0.02, w * 0.96, h * 0.96)
+                ).addClip()
+                self._eye_glow(rx, ry, rw, rh, eyes, c._glow,
+                               rgb=getattr(c, "eye_rgb", (0.60, 1.0, 0.45)))
+                NSGraphicsContext.restoreGraphicsState()
+
+        @objc.python_method
+        def _front_frame(self, c):
+            """(image, eye positions or None) of the front face right now."""
+            def at(name, pos):
+                frames = c.clips[name]
+                pos = max(0.0, min(len(frames) - 1.0, pos))
+                fi = int(pos)
+                seq = c.clip_eyes.get(name)
+                nxt = frames[fi + 1] if fi + 1 < len(frames) else None
+                return (frames[fi],
+                        (seq[fi] if seq and fi < len(seq) else None),
+                        nxt, pos - fi)
+
+            # A one-shot gesture (wake/spin/react) overrides everything.
+            if c._oneshot and c._oneshot in c.clips:
+                return at(c._oneshot, c._oneshot_f + c._sub * _ONESHOT_SPEED.get(
+                    c._oneshot, 1.0))
+            if c._gazing():
+                # Glancing at the pointer: scrub the head-turn clip.
+                kf = max(-1.0, min(1.0, c._gaze)) * 20 + 20
+                lo = min(39, int(kf))
+                a, b = c.gaze_table[lo], c.gaze_table[lo + 1]
+                img, eyes, _, _ = at("gaze", a)
+                return img, eyes, (c.clips["gaze"][b] if 0 < abs(b - a) <= 3 else None), kf - lo
+            name = c._active_clip_name(c.mode)
+            if name and c.clips.get(name):
+                return at(name, c._clip_f + c._sub * c._clip_dir * 0.8)
+            return c.center, None, None, 0.0
+
+        @objc.python_method
+        def _blit(self, img, rect, alpha):
+            img.drawInRect_fromRect_operation_fraction_respectFlipped_hints_(
+                rect, NSMakeRect(0, 0, 0, 0), 2, alpha, True, None)
 
         @objc.python_method
         def _draw_ground_shadow(self, c, w, h):
@@ -633,20 +663,23 @@ try:
             if settled and c.back is not None:
                 c.back.drawInRect_(rect)                 # back face + cyan eyes
             elif spin:
-                fi = max(0, min(len(spin) - 1, int(round(c._turn_f))))
+                tf = max(0.0, min(len(spin) - 1.0, c._turn_f))
+                fi = int(tf)
                 spin[fi].drawInRect_(rect)               # mid-turn (no face yet)
+                if fi + 1 < len(spin) and tf - fi > 0.03:
+                    self._blit(spin[fi + 1], rect, tf - fi)
             elif c.back is not None:
                 c.back.drawInRect_(rect)                 # no turnaround: just snap
             else:
                 return
 
-            level = c.levels[-1] if c.levels else 0.0
-            if settled and c.mode == "recording" and level > 0.05:
+            c._shown = None   # no dissolve across the turn
+            if settled and c._glow > 0.05:
                 NSGraphicsContext.saveGraphicsState()
                 NSBezierPath.bezierPathWithOvalInRect_(
                     NSMakeRect(w * 0.02, h * 0.02, w * 0.96, h * 0.96)
                 ).addClip()
-                self._eye_glow(rx, ry, rw, rh, c.back_eyes, level,
+                self._eye_glow(rx, ry, rw, rh, c.back_eyes, c._glow,
                                rgb=_BACK_EYE_RGB)
                 NSGraphicsContext.restoreGraphicsState()
 
@@ -907,11 +940,11 @@ try:
             fades gradually), scaled by loudness. Green for the front scribe,
             cyan for the back oracle (via *rgb*)."""
             r, g, b = rgb
-            core = min(0.65, glow * 0.85)
+            core = min(0.55, glow * 0.7)
             for nx, ny in eyes:
                 gx, gy = rx + nx * rw, ry + ny * rh
-                for scale, alpha in ((0.08, core), (0.15, core * 0.5),
-                                     (0.24, core * 0.25)):
+                for scale, alpha in ((0.07, core), (0.12, core * 0.5),
+                                     (0.19, core * 0.22)):
                     rad = rw * scale * (1.0 + glow * 0.4)
                     grad = NSGradient.alloc().initWithColors_([
                         _rgb(r, g, b, alpha),
@@ -1151,6 +1184,21 @@ try:
             self._prev_mode = "idle"
             self._oneshot = None       # a gesture clip playing once (wake/spin/react)
             self._oneshot_f = 0.0
+            # Soft transitions: what he was last drawn doing (_src_key), the
+            # last frame shown, the frame being dissolved from, and how much
+            # of the dissolve is left (1 -> 0).
+            self._src_key = None
+            self._shown = None
+            self._fade_img = None
+            self._fade = 0.0
+            # Voice pulse in the eyes: voice = Marvin's own speech level
+            # (set by the menu-bar loop), _glow = what the eyes show.
+            self.voice = 0.0
+            self._glow = 0.0
+            # 0 on a logic tick, 0.5 on the redraw half-way to the next one
+            # (see subframe): doubles the picture rate without touching the
+            # tick-counted timings.
+            self._sub = 0.0
             # Model "firefly" switch feedback: _orb_pop = 1->0 flare of the
             # orb, set on a model switch and decayed in tick().
             self._orb_pop = 0.0
@@ -1253,6 +1301,8 @@ try:
             self.back = _load_marvin_back(base)
             self.clips, self.clip_eyes = _load_marvin_clips(base)
             meta = _load_marvin_meta(base)
+            er = meta.get("eye_rgb")
+            self.eye_rgb = tuple(er) if er else (0.60, 1.0, 0.45)
             be = meta.get("back_eyes")
             self.back_eyes = (tuple(map(tuple, be)) if be else _BACK_EYES)
             self.reactive = bool(meta.get("reactive"))
@@ -1269,6 +1319,8 @@ try:
             self.skin = skin
             self._load_skin_assets(skin)
             self._oneshot = None
+            self._shown = self._fade_img = None
+            self._fade = 0.0
             self._demo_queue = []
             self._clip_f = 0.0
             self._clip_dir = 1
@@ -1387,8 +1439,18 @@ try:
                 return
             self._showcase = _Showcase(self)
 
+        def subframe(self):
+            """Redraw half-way between two ticks, with every clip position
+            moved half a step on. Marvin only; the waveform pill has no
+            frames to glide between."""
+            if self.style != "marvin" or not self.clips:
+                return
+            self._sub = 0.5
+            self.view.setNeedsDisplay_(True)
+
         def tick(self, mode, level):
             self.mode = mode
+            self._sub = 0.0
             if self._showcase is not None and not self._showcase.tick():
                 self._showcase = None
             # "Show Marvin" attention bounce: hop the whole window with a
@@ -1509,8 +1571,36 @@ try:
             else:
                 self._clip_f = 0.0
                 self._clip_dir = 1
+            # Eyes: fast attack, soft release, so the glow beats with speech.
+            src = level if mode == "recording" else self.voice
+            self._glow = max(min(1.0, src), self._glow * 0.72)
+            if self._glow < 0.01:
+                self._glow = 0.0
+            # Changed what he is doing? Dissolve from the last frame shown.
+            key = self._source_key(mode)
+            if key != self._src_key:
+                self._src_key = key
+                self._fade_img = self._shown
+                self._fade = 1.0 if self._shown is not None else 0.0
+            elif self._fade > 0.0:
+                self._fade = max(0.0, self._fade - 1.0 / _FADE_TICKS)
+                if self._fade == 0.0:
+                    self._fade_img = None
             self._tick_orb(mode)
             self._render()
+
+        def _gazing(self):
+            return bool(self.mode == "idle" and self.gaze_table
+                        and abs(self._gaze) > 0.1 and "gaze" in self.clips)
+
+        def _source_key(self, mode):
+            if self._turn_f > 0.5:
+                return "back"
+            if self._oneshot and self._oneshot in self.clips:
+                return self._oneshot
+            if self._gazing():
+                return "gaze"
+            return self._active_clip_name(mode) or "still"
 
         def _tick_reactive(self, mode):
             """Surround colour (sampled now and then, eased every tick) and

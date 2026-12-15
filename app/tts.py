@@ -30,6 +30,7 @@ import concurrent.futures
 import os
 import random
 import threading
+import time
 import wave
 
 # Model files (downloaded once to this cache dir on first use).
@@ -195,6 +196,9 @@ class Speaker:
         # streaming loop from starting the next sentence once interrupted.
         self._proc = None
         self._interrupted = threading.Event()
+        # Loudness of what is on the speaker right now, for his eyes:
+        # (start time, seconds per step, envelope 0..1), see level().
+        self._env = None
 
     @classmethod
     def from_config(cls, cfg):
@@ -395,6 +399,16 @@ class Speaker:
             self._playing = False
         return out
 
+    def level(self):
+        """How loud Marvin's own voice is at this instant, 0..1 (0 when he
+        is silent). Read from the rendered audio, not from a microphone."""
+        env = self._env
+        if env is None:
+            return 0.0
+        start, step, values = env
+        i = int((time.monotonic() - start) / step)
+        return float(values[i]) if 0 <= i < len(values) else 0.0
+
     def interrupt(self):
         """Cut playback off mid-sentence (barge-in).
 
@@ -478,10 +492,12 @@ class Speaker:
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             self._proc = proc
+            self._env = _envelope(audio, int(sr * self.pitch))
             try:
                 proc.wait()
             finally:
                 self._proc = None
+                self._env = None
                 try:
                     os.unlink(path)  # one file per speak thread — don't litter
                 except OSError:
@@ -491,6 +507,23 @@ class Speaker:
 
             sd.play(audio, int(sr * self.pitch))
             sd.wait()
+
+
+def _envelope(audio, rate, step=0.04, latency=0.12):
+    """(start, step, values): the RMS loudness of *audio* in *step*-second
+    slices, scaled so a normal syllable is near 1. *latency* is the time
+    afplay needs before the first sample is audible."""
+    import numpy as np
+
+    a = np.asarray(audio, dtype=np.float32).reshape(-1)
+    n = max(1, int(rate * step))
+    count = len(a) // n
+    if count == 0:
+        return time.monotonic(), step, np.zeros(1, dtype=np.float32)
+    rms = np.sqrt((a[:count * n].reshape(count, n) ** 2).mean(axis=1))
+    top = float(np.percentile(rms, 90)) or 1.0
+    return (time.monotonic() + latency, step,
+            np.clip(rms / top, 0.0, 1.0).astype(np.float32))
 
 
 def _split_sentences(text, min_chars=25):

@@ -228,7 +228,8 @@ class MenuBarApp(rumps.App):
         )
         if self.pill is not None:
             self.pill.set_model(config["stt"]["model"])
-        self._pill_timer = rumps.Timer(self._drive_pill, 0.05)
+        self._pill_timer = rumps.Timer(self._drive_pill, 0.025)
+        self._pill_half = False
         self._pill_timer.start()
 
         # Marvin's shared TTS voice. The Speaker itself is cheap; the ~310MB
@@ -271,6 +272,16 @@ class MenuBarApp(rumps.App):
         # Runs on the main thread (rumps timer): the only safe place to touch
         # AppKit. Sync the menu-bar title here from the thread-safe _mode flag
         # instead of from worker threads.
+        # The timer fires at 40 Hz; everything below still runs at 20 Hz.
+        # Every other firing only redraws Marvin half a step further on.
+        self._pill_half = not self._pill_half
+        if self._pill_half:
+            if self.pill is not None and hasattr(self.pill, "subframe"):
+                try:
+                    self.pill.subframe()
+                except Exception as exc:
+                    print(f"[pill] subframe failed: {exc!r}", flush=True)
+            return
         if self._reveal_requested:
             self._reveal_requested = False
             try:
@@ -365,6 +376,8 @@ class MenuBarApp(rumps.App):
                 and not getattr(self.pill, "_attn", 0)  # reveal bounce running
                 and not any(v > 0.001 for v in self.pill.levels)):
             return
+        speaker = self._speaker
+        self.pill.voice = speaker.level() if speaker is not None else 0.0
         self.pill.tick(pill_mode, level)
 
     def _copy_last_dictation(self):

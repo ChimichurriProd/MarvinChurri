@@ -219,7 +219,7 @@ def main():
         be = eye_centres(back)
         if be:
             (dest / "meta.json").write_text(json.dumps(
-                {"back_eyes": be, "reactive": True}))
+                {"back_eyes": be, "reactive": True, "eye_rgb": [0.88, 1.0, 0.58]}))
     print(f"skin {args.skin} -> {dest}")
 
 
