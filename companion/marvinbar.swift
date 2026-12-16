@@ -1,4 +1,4 @@
-// MarvinBar — native menu-bar companion for WhisperFlow.
+// MarvinBar — native menu-bar companion for Marvin Churri.
 //
 // Why this exists: macOS 26 (Tahoe) refuses to host NSStatusItems created by
 // Python interpreter processes (Apple bug FB21015611 — status items from
@@ -10,7 +10,7 @@
 import AppKit
 
 let enginePattern = "-m app --menubar"
-let appPath = NSHomeDirectory() + "/Applications/WhisperFlow.app"
+let appPath = NSHomeDirectory() + "/Applications/Marvin Churri.app"
 
 func firstExisting(_ paths: [String]) -> String? {
     paths.first { FileManager.default.fileExists(atPath: $0) }
@@ -72,7 +72,7 @@ class Delegate: NSObject, NSApplicationDelegate {
         revives.removeAll { $0 < Date().addingTimeInterval(-600) }
         guard !manualStop, revives.count < 3, freshCrashReport() else { return }
         revives.append(Date())
-        statusLine.title = "WhisperFlow: crashed — auto-restarting (\(revives.count)/3)"
+        statusLine.title = "Marvin Churri: crashed — auto-restarting (\(revives.count)/3)"
         run("/usr/bin/open", [appPath])
     }
 
@@ -101,8 +101,8 @@ class Delegate: NSObject, NSApplicationDelegate {
         menu.addItem(statusLine)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeItem("Show Marvin — where is he?", #selector(showMarvin)))
-        menu.addItem(makeItem("Start / Restart WhisperFlow", #selector(restartEngine)))
-        menu.addItem(makeItem("Force Quit WhisperFlow", #selector(forceQuitEngine)))
+        menu.addItem(makeItem("Start / Restart Marvin Churri", #selector(restartEngine)))
+        menu.addItem(makeItem("Force Quit Marvin Churri", #selector(forceQuitEngine)))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeItem("Quit this indicator", #selector(quitSelf)))
         item.menu = menu
@@ -121,13 +121,13 @@ class Delegate: NSObject, NSApplicationDelegate {
         if let pid = enginePid() {
             lastAliveAt = Date()
             manualStop = false
-            statusLine.title = "WhisperFlow: running (pid \(pid))"
+            statusLine.title = "Marvin Churri: running (pid \(pid))"
             item.button?.image = aliveIcon
-            item.button?.toolTip = "WhisperFlow is running"
+            item.button?.toolTip = "Marvin Churri is running"
         } else {
-            statusLine.title = "WhisperFlow: NOT running"
+            statusLine.title = "Marvin Churri: NOT running"
             item.button?.image = deadIcon
-            item.button?.toolTip = "WhisperFlow is NOT running — click to restart"
+            item.button?.toolTip = "Marvin Churri is NOT running — click to restart"
             maybeRevive()
         }
     }

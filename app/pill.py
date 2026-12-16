@@ -113,6 +113,7 @@ _MODEL_IDLE_CLIP = {
 # have their own event triggers.
 _IDLE_GESTURE_CLIPS = ("skeptic", "curious", "glance", "blink", "yawn", "emote",
                        "angry", "love", "stressed", "glow", "super_saiyan",
+                       "zap", "helmet",                      # R aura emotes
                        "droop", "drift", "eyeroll",          # B personals
                        "focus", "gleam", "doubletake",       # A personals
                        "stretch", "nuzzle", "hearteyes",     # G personals
@@ -600,8 +601,7 @@ try:
 
             # A one-shot gesture (wake/spin/react) overrides everything.
             if c._oneshot and c._oneshot in c.clips:
-                return at(c._oneshot, c._oneshot_f + c._sub * _ONESHOT_SPEED.get(
-                    c._oneshot, 1.0))
+                return at(c._oneshot, c._oneshot_f + c._sub * c._speed(c._oneshot))
             if c._gazing():
                 # Glancing at the pointer: scrub the head-turn clip.
                 kf = max(-1.0, min(1.0, c._gaze)) * 20 + 20
@@ -1184,6 +1184,9 @@ try:
             self.clips, self.clip_eyes = {}, {}
             self.back_eyes = _BACK_EYES
             self.clip_scale = {}
+            self.clip_weight, self.clip_speed, self.clip_bite = {}, {}, {}
+            self.clip_spit = {}
+            self._gaze_force = None   # head yaw wanted by an event (stalking the orb)
             self.reactive = False   # skin opts in via meta.json
             self.ambient = None     # smoothed (r, g, b) behind him
             self._ambient_goal = None
@@ -1325,6 +1328,12 @@ try:
             # Clips framed with a smaller head (room for an aura) are drawn
             # this much larger, so the head keeps its size on screen.
             self.clip_scale = dict(meta.get("clip_scale") or {})
+            self.clip_weight = dict(meta.get("clip_weight") or {})
+            self.clip_speed = dict(meta.get("clip_speed") or {})
+            # Frame of the "swallow" clip at which his mouth snaps shut.
+            self.clip_bite = dict(meta.get("clip_bite") or {})
+            # ...and the frame at which he opens up again to let it out.
+            self.clip_spit = dict(meta.get("clip_spit") or {})
             er = meta.get("eye_rgb")
             self.eye_rgb = tuple(er) if er else (0.60, 1.0, 0.45)
             be = meta.get("back_eyes")
@@ -1570,7 +1579,7 @@ try:
             if self._oneshot:
                 frames = self.clips.get(self._oneshot)
                 if frames and self._oneshot_f < len(frames) - 1:
-                    self._oneshot_f += _ONESHOT_SPEED.get(self._oneshot, 1.0)
+                    self._oneshot_f += self._speed(self._oneshot)
                 else:
                     self._oneshot = None
                     if self._demo_queue:  # "play all": chain the next clip
@@ -1620,8 +1629,14 @@ try:
             loud = [g for g in self._idle_gestures if g in self.clip_scale]
             calm = [g for g in self._idle_gestures if g not in self.clip_scale]
             if loud and (not calm or random.random() < 1.0 / 12.0):
-                return random.choice(loud)
+                return random.choices(
+                    loud, [self.clip_weight.get(g, 1.0) for g in loud])[0]
             return random.choice(calm)
+
+        def _speed(self, name):
+            """Frames a one-shot advances per tick."""
+            return float(self.clip_speed.get(name)
+                         or _ONESHOT_SPEED.get(name, 1.0))
 
         def _gazing(self):
             return bool(self.mode == "idle" and self.gaze_table
@@ -1658,7 +1673,11 @@ try:
                                      for a, g in zip(self.ambient, goal))
 
             target = 0.0
-            if (mode == "idle" and self.gaze_table and self._oneshot is None
+            if (self._gaze_force is not None and mode == "idle"
+                    and self._oneshot is None and self._turn_f < 0.5):
+                target = self._gaze_force     # watching his firefly
+                self._gaze_hold = 0
+            elif (mode == "idle" and self.gaze_table and self._oneshot is None
                     and self._turn_f < 0.5 and self._attn <= 0):
                 p = NSEvent.mouseLocation()
                 f = self.window.frame()
@@ -1688,7 +1707,10 @@ try:
                 return
             t = self._anim
             ev = self._orb_event
-            if ev is None:
+            if ev is not None and ev[0] == "stalk" and (
+                    mode != "idle" or self._oneshot is not None):
+                ev = self._orb_event = None   # interrupted: forget the hunt
+            if ev is None or ev[0] == "stalk":
                 # angular speed breathes on incommensurate sines: the firefly
                 # hurries, loiters, hurries — never a metronome. Always > 0.
                 sp = 0.032 * (1.0 + 0.45 * math.sin(t * 0.53 + 1.7)
@@ -1700,24 +1722,51 @@ try:
                 self._orb_theta = (self._orb_theta + sp) % (2.0 * math.pi)
                 x, y, z = _orb_orbit(t, self._orb_theta, self._w)
                 self._orb_pos = (x, y, z, 1.0)
-                if mode == "idle" and self._oneshot is None:
+                self._gaze_force = None
+                if ev is not None:
+                    # Hunting: his head follows the firefly while he can see
+                    # it, and he strikes as it crosses in front of his face.
+                    ev[1] += 1
+                    off = (x - self._w / 2.0) / (self._w * 0.17)
+                    self._gaze_force = (max(-1.0, min(1.0, off))
+                                        if z > -0.25 else 0.0)
+                    centred = z > 0.45 and abs(off) < 0.45
+                    if (ev[1] > 30 and centred) or ev[1] > 420:
+                        self._gaze_force = None
+                        self._orb_event = ["swallow", 0, x, y]
+                        self._oneshot = "swallow"
+                        self._oneshot_f = 0.0
+                elif mode == "idle" and self._oneshot is None:
                     self._orb_notice_t -= 1
                     self._orb_swallow_t -= 1
                     # both events wait for the orb to be out front where the
                     # story reads: he reacts to something he can see.
-                    if self._orb_swallow_t <= 0 and z > 0.45:
-                        self._orb_event = ["swallow", 0, x, y]
+                    if self._orb_swallow_t <= 0 and (
+                            z > 0.45 or "swallow" in self.clips):
                         self._orb_swallow_t = random.randint(3600, 7200)
+                        if "swallow" in self.clips and self.gaze_table:
+                            self._orb_event = ["stalk", 0]   # watch, then bite
+                        elif "swallow" in self.clips:
+                            self._orb_event = ["swallow", 0, x, y]
+                            self._oneshot = "swallow"
+                            self._oneshot_f = 0.0
+                        else:
+                            self._orb_event = ["swallow", 0, x, y]
                     elif self._orb_notice_t <= 0 and z > 0.3:
                         self._orb_notice()
                         self._orb_notice_t = random.randint(900, 2400)
             elif ev[0] == "swallow":
                 # spiral from the orbit into his mouth over ~1.5 s
                 ev[1] += 1
-                p = min(1.0, ev[1] / 30.0)
+                # With a bite clip the orb arrives exactly as the mouth
+                # snaps shut; without one it takes its usual ~1.5 s.
+                ticks = 30.0
+                if self._oneshot == "swallow" and "swallow" in self.clip_bite:
+                    ticks = max(6.0, self.clip_bite["swallow"]
+                                / self._speed("swallow"))
+                p = min(1.0, ev[1] / ticks)
                 e = p * p                      # ease-in: the pull accelerates
-                mx = self._w / 2.0
-                my = self._w / 2.0 + self._w * 0.062   # his mouth area
+                mx, my = self._w / 2.0, self._w * 0.562   # his mouth
                 ang = self._orb_theta + p * 7.0        # tightening spiral
                 wob = (1.0 - p) * self._w * 0.022
                 self._orb_pos = (
@@ -1730,12 +1779,29 @@ try:
                     self._orb_pos = None
                     self._orb_trail = []
             elif ev[0] == "digest":
-                # ~1.8 s of head pulsing in the orb's colour (_digest_glow),
-                # then it pops back out onto its orbit with a flare.
+                # The head pulses in the orb's colour (_digest_glow). With a
+                # bite clip he then opens up again and it flies back out;
+                # without one it pops back onto its orbit after ~1.8 s.
                 ev[1] += 1
-                if ev[1] >= 36:
+                spit = getattr(self, "clip_spit", {}).get("swallow")
+                if self._oneshot == "swallow" and spit is not None:
+                    if self._oneshot_f >= spit:
+                        self._orb_event = ["spit", 0]
+                        self._orb_pop = 1.0
+                elif ev[1] >= 36:
                     self._orb_event = None
                     self._orb_pop = 1.0
+            elif ev[0] == "spit":
+                # out of his mouth and back onto the orbit in ~0.7 s
+                ev[1] += 1
+                p = min(1.0, ev[1] / 14.0)
+                e = 1.0 - (1.0 - p) * (1.0 - p)   # ease-out: it shoots out
+                mx, my = self._w / 2.0, self._w * 0.562   # his mouth
+                x, y, z = _orb_orbit(t, self._orb_theta, self._w)
+                self._orb_pos = (mx + (x - mx) * e, my + (y - my) * e,
+                                 1.0, 0.35 + 0.65 * p)
+                if p >= 1.0:
+                    self._orb_event = None
             if self._orb_pos is not None:
                 self._orb_trail.append(self._orb_pos)
                 if len(self._orb_trail) > 8:
@@ -1758,6 +1824,11 @@ try:
             if name in self.clips:
                 self._oneshot = name
                 self._oneshot_f = 0.0
+                if (name == "swallow" and self._orb_event is None
+                        and self._orb_pos is not None):
+                    # Played by hand (menu): the orb still has to go in.
+                    x, y = self._orb_pos[0], self._orb_pos[1]
+                    self._orb_event = ["swallow", 0, x, y]
 
         def face_back(self):
             """Turn to the back 'oracle' persona (while answering a question).

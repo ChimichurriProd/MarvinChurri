@@ -1,1 +1,1 @@
-{"back_eyes": [[0.3758, 0.5371], [0.6268, 0.5355]], "reactive": true, "eye_rgb": [0.88, 1.0, 0.58], "clip_scale": {"super_saiyan": 1.65}}
+{"back_eyes": [[0.3758, 0.5371], [0.6268, 0.5355]], "reactive": true, "eye_rgb": [0.88, 1.0, 0.58], "clip_scale": {"helmet": 1.65, "love": 1.65, "super_saiyan": 1.65, "swallow": 1.65, "zap": 1.65}, "clip_weight": {"helmet": 0.12}, "clip_speed": {"helmet": 0.8, "love": 0.75, "swallow": 0.8, "zap": 0.8}, "clip_bite": {"swallow": 19}, "clip_spit": {"swallow": 54}}

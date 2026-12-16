@@ -119,7 +119,7 @@ class MenuBarApp(rumps.App):
         # processes (Apple bug FB21015611), so this item is invisible there —
         # the MarvinBar companion below is the visible indicator instead.
         icon = _skin_icon(config.get("ui", {}).get("marvin_skin"))
-        super().__init__("WhisperFlow", icon=icon, quit_button=None)
+        super().__init__("Marvin Churri", icon=icon, quit_button=None)
         self._has_icon = icon is not None
 
         # Launch the native menu-bar companion (dimmed face = engine dead,
@@ -391,13 +391,12 @@ class MenuBarApp(rumps.App):
         self._park_notice("Senaste dikteringen ligger i urklipp. Tryck Cmd+V.")
 
     def _pill_clicked(self):
-        """Single click on Marvin. While he's talking it means "shut up" —
-        poking him mid-monologue must never ALSO switch the STT model, so the
-        model cycle only happens when he's quiet."""
+        """Single click on Marvin: while he's talking it means "shut up".
+        It does nothing else. (It used to step to the next STT model, which
+        made every stray click change how dictation behaved; the model is
+        chosen in the menu.)"""
         if self.engine.stop_speaking():
             print("[speak] cut off by click", flush=True)
-            return
-        self.cycle_model()
 
     def cycle_model(self):
         values = [v for v, _ in MODEL_CHOICES]
@@ -712,7 +711,7 @@ class MenuBarApp(rumps.App):
             enabled = False
             self.config.setdefault("wakeword", {})["enabled"] = False
             rumps.notification(
-                "WhisperFlow", "Hands-free unavailable",
+                "Marvin Churri", "Hands-free unavailable",
                 "No wake-word model is installed — see scripts/train_wakeword.sh",
             )
         if getattr(self, "_wake_item", None) is not None:
@@ -790,7 +789,7 @@ class MenuBarApp(rumps.App):
                 "terms", []).append(term)
             self.engine.reload_vocabulary()
             self._save_config()
-            rumps.notification("WhisperFlow", "Vocabulary", f"Added: {term}")
+            rumps.notification("Marvin Churri", "Vocabulary", f"Added: {term}")
 
     def _add_vocab_fix(self):
         resp = rumps.Window(
@@ -805,7 +804,7 @@ class MenuBarApp(rumps.App):
                 self.config.setdefault("vocabulary", {}).setdefault(
                     "fixes", {})[wrong] = right
                 self._save_config()
-                rumps.notification("WhisperFlow", "Correction",
+                rumps.notification("Marvin Churri", "Correction",
                                    f"{wrong} → {right}")
 
     def _set_cue_sound(self, which, name):
@@ -927,6 +926,17 @@ class MenuBarApp(rumps.App):
                                ("R", "Robot")):
                 add(label, (lambda k=key: self._apply_skin(k)), look_sub,
                     state=(key == cur_skin))
+        # Preview animations: one-shot on the pill, or the whole set at once
+        # in the showcase grid window.
+        if self.pill is not None and getattr(self.pill, "clips", None):
+            anim_sub = submenu("Animations", icon="film")
+            add("Play all on Marvin", lambda: self.pill.play_all(), anim_sub)
+            add("All at once (window)…",
+                lambda: self.pill.show_showcase(), anim_sub)
+            sep(anim_sub)
+            for cname in sorted(self.pill.clips):
+                add(cname.replace("_", " ").title(),
+                    (lambda n=cname: self.pill.play_oneshot(n)), anim_sub)
         sep()
 
         # ---- More settings: everything else, grouped
@@ -990,17 +1000,6 @@ class MenuBarApp(rumps.App):
             state=talk_on, icon="hand.tap")
         add("Say something", lambda: self._marvin_speak(force=True), more,
             icon="quote.bubble")
-        # Preview animations: one-shot on the pill, or the whole set at once
-        # in the showcase grid window.
-        if self.pill is not None and getattr(self.pill, "clips", None):
-            anim_sub = submenu("Animations", more, icon="film")
-            add("Play all on Marvin", lambda: self.pill.play_all(), anim_sub)
-            add("All at once (window)…",
-                lambda: self.pill.show_showcase(), anim_sub)
-            sep(anim_sub)
-            for cname in sorted(self.pill.clips):
-                add(cname.replace("_", " ").title(),
-                    (lambda n=cname: self.pill.play_oneshot(n)), anim_sub)
 
         sep(more)
         sc = self.config.get("sound_cues", {})
@@ -1022,7 +1021,7 @@ class MenuBarApp(rumps.App):
         else:
             add("Pause listening", lambda: self.toggle_pause(self.pause_item),
                 menu, icon="pause.circle")
-        add("Quit WhisperFlow", lambda: rumps.quit_application(), menu,
+        add("Quit Marvin Churri", lambda: rumps.quit_application(), menu,
             icon="power")
 
         NSMenu.popUpContextMenu_withEvent_forView_(menu, event, view)
@@ -1092,7 +1091,7 @@ class MenuBarApp(rumps.App):
         if self.pill is not None:
             self.pill.set_model(value)
         self._save_config()
-        rumps.notification("WhisperFlow", "Model changed", f"Now using: {value}")
+        rumps.notification("Marvin Churri", "Model changed", f"Now using: {value}")
 
     # ---------------- file transcription (drop on Marvin / menu) ----------
 
@@ -1186,16 +1185,16 @@ class MenuBarApp(rumps.App):
 
     def request_permission(self, _sender):
         if prompt_for_trust() or is_trusted():
-            rumps.alert("WhisperFlow", "Accessibility is granted. You're ready "
+            rumps.alert("Marvin Churri", "Accessibility is granted. You're ready "
                         "to dictate.")
             self.set_state("idle")
         else:
             rumps.alert(
-                "WhisperFlow — permission needed",
+                "Marvin Churri — permission needed",
                 "Open System Settings → Privacy & Security → Accessibility and "
                 "turn ON the Python entries (shown as 'Python' and 'python3.x'); "
                 "do the same under Input Monitoring. Then quit and reopen "
-                "WhisperFlow.\n\nAfter a Homebrew Python upgrade the old "
+                "Marvin Churri.\n\nAfter a Homebrew Python upgrade the old "
                 "entries stop working even though they look switched on: remove "
                 "them with − and add them again.",
             )

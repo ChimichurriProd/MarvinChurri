@@ -702,7 +702,7 @@ def test_pill_click_stops_speech_instead_of_cycling_the_model():
 
     s.engine = Eng(talking=False)
     s._pill_clicked()
-    assert s.cycled == 1            # he was quiet: normal model cycle
+    assert s.cycled == 0            # quiet: a click no longer switches model
 
 
 def test_wake_uses_lower_threshold_while_marvin_speaks():

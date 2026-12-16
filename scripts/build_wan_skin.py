@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import (binary_closing, binary_fill_holes,
+from scipy.ndimage import (binary_closing, binary_fill_holes, binary_opening,
                            distance_transform_edt, gaussian_filter, label)
 
 SIZE = 256
@@ -116,7 +116,7 @@ NORMAL_HEAD = 0.66
 AURA_SCALE = NORMAL_HEAD / AURA_HEAD
 
 
-def key_aura(img):
+def key_aura(img, fill=True):
     """Key a glowing frame on black to true alpha.
 
     Light was added to black, so how bright a pixel is IS how much of it
@@ -133,20 +133,41 @@ def key_aura(img):
     # be opaque anyway. Dark shadows inside it (knit gaps, under a spike)
     # are small enclosed holes and are filled; the big dark pockets between
     # spikes and flames are background seen through the fire and are not.
+    # Grey wool counts as body too even where it is dim: it has no colour,
+    # which no flame, heart or spark can say of itself.
     k = max(1, int(round(v.shape[1] / 500.0)))
-    body = binary_closing(v > 95, iterations=k)
-    holes = binary_fill_holes(body) & ~body
-    lbl, n = label(holes)
-    if n:
-        sizes = np.bincount(lbl.ravel())
-        small = sizes < (0.035 * v.shape[1]) ** 2
-        small[0] = False
-        body |= small[lbl]
-    lbl, n = label(body)
-    if n:
+    sat = (v - a.min(axis=2)) / np.maximum(v, 1.0)
+    mask = binary_closing((v > 95) | ((sat < 0.22) & (v > 30)), iterations=k)
+
+    def largest(m):
+        lbl, n = label(m)
+        if not n:
+            return m
         sizes = np.bincount(lbl.ravel())
         sizes[0] = 0
-        body = lbl == sizes.argmax()
+        return lbl == sizes.argmax()
+
+    if fill:
+        # Whatever the head itself encloses is head: eyelids, an open mouth,
+        # a black visor. Thin bright lines (a ring of lightning) are opened
+        # away first, so they cannot fence in the background around him.
+        core = largest(binary_opening(mask, iterations=2 * k))
+        mask |= binary_fill_holes(core)
+    else:
+        # Thick fire encloses real background (pockets between spikes), so
+        # only small shadows are closed here.
+        holes = binary_fill_holes(mask) & ~mask
+        lbl, n = label(holes)
+        if n:
+            sizes = np.bincount(lbl.ravel())
+            small = sizes < (0.035 * v.shape[1]) ** 2
+            small[0] = False
+            mask |= small[lbl]
+        # ...and whatever the plain grey wool encloses (his eyes, before
+        # he has caught fire).
+        grey = binary_closing((sat < 0.22) & (v > 30), iterations=k)
+        mask |= binary_fill_holes(largest(grey))
+    body = largest(mask)
     solid = np.clip((distance_transform_edt(body) - 1.0 * k) / (2.0 * k),
                     0.0, 1.0)
     alpha = np.maximum(glow, solid)
@@ -164,31 +185,78 @@ def key_aura(img):
     return Image.fromarray(out, "RGBA")
 
 
-def build_aura(mp4, dest, hold=14, hold_loops=2):
-    """One aura emote from a one-way clip (normal -> powered up): rise, hold
-    the peak (its last frames back and forth), then fall back at double
-    speed. Frames are stored once; order.json is the playback order."""
+def build_aura(mp4, dest):
+    """One aura emote. Two shapes of source clip, told apart by whether it
+    ends where it began:
+
+    one-way (normal -> transformed): rise, hold the peak (its last frames
+      back and forth), then play the rise backwards to return.
+    round trip (ends in the start pose): played as it is, trimmed to where
+      something happens.
+
+    Frames are stored once; order.json is the playback order. Optional
+    <name>.json beside the clip: {"hold": frames, "loops": n, "back_step": n,
+    "weight": idle-pool weight, "speed": frames per tick, "bite_s": second
+    at which his mouth snaps shut, ...extra meta}."""
     name = mp4.stem
+    opt = {}
+    side = mp4.with_suffix(".json")
+    if side.exists():
+        opt = json.loads(side.read_text())
     size = int(round(SIZE * AURA_SCALE / 2) * 2)
     frames = []
     with tempfile.TemporaryDirectory() as td:
         subprocess.run(["ffmpeg", "-v", "error", "-i", str(mp4),
                         "-fps_mode", "passthrough", f"{td}/f_%04d.png"], check=True)
         for f in sorted(Path(td).glob("f_*.png"))[::2][:61]:
-            frames.append(shrink(key_aura(Image.open(f)), size))
-    lo, _ = active_span(frames, frames[0], frames[-1])
-    frames = frames[lo:]
-    n = len(frames)
-    hold = min(hold, n - 1)
-    peak = list(range(n - 1, n - 1 - hold, -1)) + list(range(n - hold, n))
-    order = list(range(n)) + peak * hold_loops + list(range(n - 1, -1, -2))
-    if order[-1] != 0:
-        order.append(0)
+            img = Image.open(f)
+            # "key": "solid" = no light outside the body (a costume, a
+            # turn): the plain wool keyer, which keeps dark chrome and
+            # black glass opaque.
+            keyed = (key_wool(img) if opt.get("key") == "solid"
+                     else key_aura(img, bool(opt.get("fill", True))))
+            frames.append(shrink(keyed, size))
+    round_trip = _diff(frames[0], frames[-1]) < 2.5
+    if round_trip:
+        lo, hi = active_span(frames, frames[0], frames[-1])
+        frames = frames[lo:hi + 1]
+        order = list(range(len(frames)))
+    else:
+        lo, _ = active_span(frames, frames[0], frames[-1])
+        frames = frames[lo:]
+        n = len(frames)
+        hold = min(int(opt.get("hold", 14)), n - 1)
+        peak = list(range(n - 1, n - 1 - hold, -1)) + list(range(n - hold, n))
+        order = (list(range(n)) + peak * int(opt.get("loops", 2))
+                 + list(range(n - 1, -1, -int(opt.get("back_step", 2)))))
+        if order[-1] != 0:
+            order.append(0)
+    if "bite_s" in opt:
+        # Seconds into the source clip -> frame in the stored clip
+        # (12 stored frames per second, minus what was trimmed off).
+        opt["bite"] = max(0, int(round(opt.pop("bite_s") * 12)) - lo)
+    # "tail": stored-frame indices played after the clip proper (he opens
+    # his mouth again to let the orb out, say).
+    order += [i for i in opt.get("tail", []) if 0 <= i < len(frames)]
     write_clip(dest, name, frames, eyes=False)
     (dest / name / "order.json").write_text(json.dumps(order))
-    print(f"{name}: aura, {size}px, plays {len(order)} frames "
-          f"(skipped {lo} idle at the start)")
-    return name
+    print(f"{name}: aura, {'round trip' if round_trip else 'one-way'}, "
+          f"{size}px, plays {len(order)} frames (skipped {lo} idle at the start)")
+    return name, opt
+
+
+def aura_meta(built):
+    """meta.json entries for the aura clips: draw scale, idle-pool weight,
+    playback speed, and anything else the sidecar carries (e.g. "bite")."""
+    out = {"clip_scale": {n: round(AURA_SCALE, 4) for n, _ in built},
+           "clip_weight": {n: o["weight"] for n, o in built if "weight" in o},
+           "clip_speed": {n: o["speed"] for n, o in built if "speed" in o}}
+    for n, o in built:
+        for key, val in o.items():
+            if key not in ("hold", "loops", "back_step", "weight", "speed",
+                           "fill", "key", "tail"):
+                out.setdefault("clip_" + key, {})[n] = val
+    return out
 
 
 def shrink(img, size=None):
@@ -258,7 +326,7 @@ def main():
     meta_path = dest / "meta.json"
     if args.aura_only:
         meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
-        meta["clip_scale"] = {n: round(AURA_SCALE, 4) for n in auras}
+        meta.update(aura_meta(auras))
         meta_path.write_text(json.dumps(meta))
         print(f"skin {args.skin} -> {dest} (aura only)")
         return
@@ -315,8 +383,7 @@ def main():
         if be:
             (dest / "meta.json").write_text(json.dumps(
                 {"back_eyes": be, "reactive": True,
-                 "eye_rgb": [0.88, 1.0, 0.58],
-                 "clip_scale": {n: round(AURA_SCALE, 4) for n in auras}}))
+                 "eye_rgb": [0.88, 1.0, 0.58], **aura_meta(auras)}))
     print(f"skin {args.skin} -> {dest}")
 
 

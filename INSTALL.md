@@ -1,4 +1,4 @@
-# Installing WhisperFlow on a Mac
+# Installing Marvin Churri on a Mac
 
 Local, offline voice dictation for macOS with an animated Marvin. Hold a hotkey,
 speak, and your words are transcribed and cleaned up entirely on your own
@@ -13,7 +13,7 @@ auto-detected. Marvin shakes/nods his head and his eyes glow while he listens.
 
 ## Install (one click)
 
-1. Copy this whole **WhisperFlow** folder to the new Mac (AirDrop, USB, or
+1. Copy this whole **Marvin Churri** folder to the new Mac (AirDrop, USB, or
    iCloud — anywhere is fine).
 2. Open the folder and **double-click `install.command`**.
    - If macOS says *"cannot be opened because it is from an unidentified
@@ -29,13 +29,13 @@ auto-detected. Marvin shakes/nods his head and his eyes glow while he listens.
 
 macOS won't let any app watch your keyboard or type for you without permission,
 and it identifies this app as **"python3.x"** (because it runs on Python), not
-"WhisperFlow". After the installer finishes:
+"Marvin Churri". After the installer finishes:
 
 1. **System Settings → Privacy & Security → Accessibility** → turn **ON** the
    `python3.x` entry (and **Python**, if it is listed too).
 2. **System Settings → Privacy & Security → Input Monitoring** → turn **ON** the
    same entries.
-3. Right-click Marvin → **Quit**, then reopen **WhisperFlow** from your
+3. Right-click Marvin → **Quit**, then reopen **Marvin Churri** from your
    **Applications** folder.
 
 (The installer prints the exact `python3.x` version and its path.)
@@ -61,7 +61,7 @@ Python: macOS ties the permission to the exact Python file, so the old entries
 still look switched on but no longer count. Marvin tells you in a bubble.
 1. In **Accessibility** and **Input Monitoring**, select every `python3.x` /
    `Python` entry and remove it with **−**.
-2. Quit and reopen WhisperFlow. macOS asks again → **Open System Settings** and
+2. Quit and reopen Marvin Churri. macOS asks again → **Open System Settings** and
    switch the new entries on (add them with **+** if they don't appear).
 3. Quit and reopen once more — a permission only applies to a fresh start.
 
@@ -82,7 +82,7 @@ plugged in has become the input. Right-click Marvin → **Microphone** → pick
 ## Uninstall
 
 ```bash
-rm -rf ~/Library/WhisperFlow ~/Applications/WhisperFlow.app
+rm -rf ~/Library/WhisperFlow ~/Applications/"Marvin Churri.app"
 ```
 
 Then remove the `python3.x` entries from Accessibility / Input Monitoring, and
@@ -93,5 +93,5 @@ the Login Item in System Settings → General → Login Items.
 If you have access to the repo, on the new Mac:
 
 ```bash
-git clone <repo-url> WhisperFlow && cd WhisperFlow && bash install.command
+git clone https://github.com/ChimichurriProd/MarvinChurri.git && cd MarvinChurri && bash install.command
 ```

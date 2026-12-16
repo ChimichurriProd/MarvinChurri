@@ -1,11 +1,11 @@
 #!/bin/bash
 # Sync source (this repo) -> the runtime install the app actually runs from.
 #
-# The login item / MarvinBar launches ~/Library/WhisperFlow/WhisperFlow.app,
+# The login item / MarvinBar launches "~/Library/WhisperFlow/Marvin Churri.app",
 # which runs ~/Library/WhisperFlow's OWN app code, venv and config.json.
 # Editing code here in the repo does NOTHING for the running app until it is
 # synced over — that's what this script is for. Run it after every change,
-# then restart the app (MarvinBar menu or relaunch WhisperFlow.app).
+# then restart the app (MarvinBar menu or relaunch Marvin Churri.app).
 #
 # Deliberately NOT synced:
 #   - config.json  (runtime keeps its own user state: pill position, skin,
@@ -13,7 +13,7 @@
 #     appears; load_config() fills missing keys with defaults regardless)
 #   - .venv        (separate install; new pip deps must be installed there
 #     too: ~/Library/WhisperFlow/.venv/bin/pip install ...)
-#   - WhisperFlow.app  (runtime bundle's launcher points at runtime paths;
+#   - Marvin Churri.app  (runtime bundle's launcher points at runtime paths;
 #     rebuild it there with scripts/build_app.sh FROM the runtime dir if the
 #     launcher itself must change)
 set -euo pipefail
@@ -39,4 +39,4 @@ GIT_DESC="$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo no-git)"
 echo "synced $(date '+%Y-%m-%d %H:%M:%S') from $GIT_DESC" > "$DST/build_stamp.txt"
 
 echo "synced $SRC -> $DST"
-echo "restart the app to pick it up (MarvinBar menu, or relaunch WhisperFlow.app)"
+echo "restart the app to pick it up (MarvinBar menu, or relaunch Marvin Churri.app)"

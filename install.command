@@ -1,11 +1,11 @@
 #!/bin/bash
-# WhisperFlow — one-click installer for macOS (Apple Silicon).
+# Marvin Churri — one-click installer for macOS (Apple Silicon).
 #
 # Double-click this file in Finder. It sets up everything needed and leaves you
 # with a menu-bar dictation app that starts automatically at login:
 #   • Homebrew (if missing)      • Python + all libraries
 #   • Ollama + the cleanup model • the speech model (pre-downloaded)
-#   • WhisperFlow.app in your Applications, added to Login Items
+#   • Marvin Churri.app in your Applications, added to Login Items
 #
 # The only thing it can't do for you is grant macOS permissions — it prints
 # clear instructions for that at the end (a one-time click).
@@ -25,7 +25,7 @@ APPDIR="$HOME/Applications"
 LLM_MODEL="gemma4:12b"
 
 clear
-echo "${BOLD}WhisperFlow installer${RESET}"
+echo "${BOLD}Marvin Churri installer${RESET}"
 echo "Local, offline voice dictation for macOS. This takes ~5–15 min mostly"
 echo "downloading models. You can keep using your Mac while it runs."
 echo
@@ -108,12 +108,16 @@ except Exception:
 PY
 
 # --- 6. Build the app + autostart ----------------------------------------
-step "Building WhisperFlow.app"
+step "Building Marvin Churri.app"
 bash "$DEST/scripts/build_app.sh" >/dev/null 2>&1 || die "App build failed."
 mkdir -p "$APPDIR"
-rm -rf "$APPDIR/WhisperFlow.app"
-cp -R "$DEST/WhisperFlow.app" "$APPDIR/WhisperFlow.app"
-ok "installed to $APPDIR/WhisperFlow.app"
+rm -rf "$APPDIR/Marvin Churri.app"
+# Until 2026-12 the app was called WhisperFlow: remove the old copies and
+# their login item so two engines never start side by side.
+rm -rf "$APPDIR/WhisperFlow.app" "$APPDIR/Force Quit WhisperFlow.app" "$DEST/WhisperFlow.app"
+osascript -e 'tell application "System Events" to delete (every login item whose name is "WhisperFlow")' >/dev/null 2>&1 || true
+cp -R "$DEST/Marvin Churri.app" "$APPDIR/Marvin Churri.app"
+ok "installed to $APPDIR/Marvin Churri.app"
 
 # MarvinBar — the native menu-bar face + kill switch. macOS 26 hides status
 # items owned by the Python process, so this Swift companion owns it instead.
@@ -129,12 +133,12 @@ else
 fi
 
 step "Adding to Login Items (starts automatically each login)"
-osascript -e "tell application \"System Events\" to make login item at end with properties {path:\"$APPDIR/WhisperFlow.app\", hidden:false}" >/dev/null 2>&1 \
+osascript -e "tell application \"System Events\" to make login item at end with properties {path:\"$APPDIR/Marvin Churri.app\", hidden:false}" >/dev/null 2>&1 \
     && ok "added to Login Items" || warn "couldn't add Login Item automatically (you can add it in System Settings → General → Login Items)"
 
 # --- 7. Launch + permission guidance -------------------------------------
-step "Starting WhisperFlow"
-open "$APPDIR/WhisperFlow.app"
+step "Starting Marvin Churri"
+open "$APPDIR/Marvin Churri.app"
 sleep 3
 ok "launched — look for the little Marvin face on your screen"
 
@@ -142,15 +146,15 @@ cat <<EOF
 
 ${BOLD}${GREEN}Almost done — one manual step (macOS security).${RESET}
 
-WhisperFlow needs two permissions. macOS shows it as ${BOLD}"$PYVER"${RESET}
-(not "WhisperFlow"), because the app runs on Python.
+Marvin Churri needs two permissions. macOS shows it as ${BOLD}"$PYVER"${RESET}
+(not "Marvin Churri"), because the app runs on Python.
 
   1. System Settings → Privacy & Security → ${BOLD}Accessibility${RESET}
        → turn ON the ${BOLD}$PYVER${RESET} entry (add it with + if missing:
          $PY )
   2. System Settings → Privacy & Security → ${BOLD}Input Monitoring${RESET}
        → turn ON ${BOLD}$PYVER${RESET} (same path if you need to add it)
-  3. Click the menu-bar Marvin icon → Quit, then reopen WhisperFlow from Applications.
+  3. Click the menu-bar Marvin icon → Quit, then reopen Marvin Churri from Applications.
 
 Then: click into any text field, ${BOLD}hold Control+Shift+Space, speak, release${RESET}.
 Allow the Microphone prompt the first time. Works in Swedish and English.

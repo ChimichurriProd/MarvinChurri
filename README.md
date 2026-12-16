@@ -1,4 +1,4 @@
-# WhisperFlow Local
+# Marvin Churri
 
 A fully local, offline [Wispr Flow](https://wisprflow.ai) clone for macOS.
 Hold a global hotkey, speak, release — your words are transcribed by a local
@@ -38,7 +38,7 @@ ollama pull llama3.1:8b
 ollama pull phi3:mini
 ```
 
-WhisperFlow talks to Ollama's `/api/chat` with `think: false`. Reasoning-capable
+Marvin Churri talks to Ollama's `/api/chat` with `think: false`. Reasoning-capable
 models (gemma4, qwen3) spend their whole token budget on hidden thinking under
 the older `/api/generate` and hand back an empty answer.
 
@@ -59,7 +59,7 @@ After granting Input Monitoring or Accessibility, restart the terminal app.
 
 After a Homebrew Python upgrade these grants silently stop applying (they
 belong to the old Python file) — see **Troubleshooting** in
-[INSTALL.md](INSTALL.md). WhisperFlow detects it and says so in a bubble, and
+[INSTALL.md](INSTALL.md). Marvin Churri detects it and says so in a bubble, and
 it also warns when a take is pure silence (wrong input device or no mic
 permission) instead of transcribing Whisper's hallucinations.
 
@@ -151,7 +151,7 @@ Set `injection.delivery_method` in `config.json`:
                                // name. Switch live: right-click Marvin → Microphone
   },
   "vocabulary": {
-    "terms": ["Ollama", "WhisperFlow"],  // bias Whisper toward these spellings
+    "terms": ["Ollama", "Marvin Churri"],  // bias Whisper toward these spellings
     "fixes": { "olama": "Ollama" }        // force exact corrections (wrong->right)
   }
 }
@@ -159,7 +159,7 @@ Set `injection.delivery_method` in `config.json`:
 
 ### Custom vocabulary
 
-Teach WhisperFlow *your* words — names, jargon, brands, acronyms — so they
+Teach Marvin Churri *your* words — names, jargon, brands, acronyms — so they
 transcribe correctly instead of being mangled:
 
 - **`terms`**: a list of words/phrases. These are fed to Whisper as context so
@@ -246,7 +246,7 @@ switch it on in **Settings → Hands-free**.
 }
 ```
 
-**It does not open a second microphone.** WhisperFlow already holds one
+**It does not open a second microphone.** Marvin Churri already holds one
 `InputStream` for the app's lifetime (see the `app/audio.py` docstring — that
 design exists because tearing PortAudio streams up and down deadlocks
 CoreAudio's HAL). The wake word is a *tap* on that same stream, so turning it on

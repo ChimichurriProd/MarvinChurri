@@ -1,19 +1,19 @@
 #!/bin/bash
-# Build WhisperFlow.app — a real macOS app bundle wrapping the Python engine.
+# Build "Marvin Churri.app" — a real macOS app bundle wrapping the Python engine.
 #
 # Why a bundle: macOS ties Accessibility/Input-Monitoring/Microphone
 # permissions to a stable code identity. A bare `python -m app` launched by
 # launchd resolves to the ambiguous shared "org.python.python" identity, so
-# grants never stick. A bundle gives ONE identity ("WhisperFlow") that you
+# grants never stick. A bundle gives ONE identity ("Marvin Churri") that you
 # grant once, plus double-click launch and a menu-bar-only presence.
 #
 # Re-run this any time after changing code; it only rebuilds the wrapper, not
-# the venv. Output: ./WhisperFlow.app
+# the venv. Output: "./Marvin Churri.app"
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PYTHON="$ROOT/.venv/bin/python"
-APP="$ROOT/WhisperFlow.app"
+APP="$ROOT/Marvin Churri.app"
 MACOS="$APP/Contents/MacOS"
 RES="$APP/Contents/Resources"
 
@@ -31,7 +31,7 @@ mkdir -p "$MACOS" "$RES"
 # a crash/kill loses everything still sitting in the buffer.
 LOG_DIR="$HOME/Library/Logs/whisperflow-local"
 mkdir -p "$LOG_DIR"
-cat > "$MACOS/WhisperFlow" <<EOF
+cat > "$MACOS/MarvinChurri" <<EOF
 #!/bin/bash
 cd "$ROOT"
 # Rotate the log at 5 MB (one .old generation) — it appends forever otherwise.
@@ -39,7 +39,7 @@ LOG="$LOG_DIR/app.log"
 [ -f "\$LOG" ] && [ "\$(stat -f%z "\$LOG")" -gt 5242880 ] && mv "\$LOG" "\$LOG.old"
 exec "$PYTHON" -u -m app --menubar >> "\$LOG" 2>&1
 EOF
-chmod +x "$MACOS/WhisperFlow"
+chmod +x "$MACOS/MarvinChurri"
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -47,17 +47,17 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>WhisperFlow</string>
-    <key>CFBundleDisplayName</key><string>WhisperFlow</string>
+    <key>CFBundleName</key><string>Marvin Churri</string>
+    <key>CFBundleDisplayName</key><string>Marvin Churri</string>
     <key>CFBundleIdentifier</key><string>local.whisperflow.app</string>
     <key>CFBundleVersion</key><string>0.1.0</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleExecutable</key><string>WhisperFlow</string>
+    <key>CFBundleExecutable</key><string>MarvinChurri</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>WhisperFlow transcribes your dictation locally.</string>
+    <string>Marvin Churri transcribes your dictation locally.</string>
     <key>NSHumanReadableCopyright</key><string>Local, offline dictation.</string>
 </dict>
 </plist>
